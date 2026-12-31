@@ -3,8 +3,6 @@ import sys
 import unittest
 import numpy as np
 import cv2
-import datetime
-from zoneinfo import ZoneInfo
 
 # Ensure backend directory is in path
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -14,379 +12,311 @@ import face_rec
 import database
 import main
 
+
+def _place_face_on_canvas(canvas, face_bgr, top, left, pad=24):
+    """Places a face crop on a neutral background with border replication padding for natural detection."""
+    padded = cv2.copyMakeBorder(face_bgr, pad, pad, pad, pad, cv2.BORDER_REPLICATE)
+    h, w = padded.shape[:2]
+    canvas[top:top + h, left:left + w] = padded
+
+
 class TestFaceRecognitionSystem(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         database.init_db()
         main.load_and_train_recognizer(force=False)
-        cls.student_a_id = '2401151028' # Peeyush Kumar Tiwari
-        cls.student_b_id = '2401151012' # Rishu Kumar
-        cls.student_c_id = '2401151030' # Ahsas Singh
-        
-        # Load sample face crops for students A and B
+        cls.student_a_id = '2401151028'  # Peeyush Tiwari
+        cls.student_b_id = '2401151012'  # Sagar Banawal
+        cls.student_c_id = '2401151001'  # Alokpati Tiwari
+        cls.student_d_id = '2401151027'  # Pushkar Pandey
+        cls.synthetic_id = '2401151030'  # Synthetic cartoon drawing (must be rejected)
+
         cls.face_a = cv2.imread(os.path.join(BASE_DIR, 'data', 'faces', cls.student_a_id, 'face_1.png'))
         cls.face_b = cv2.imread(os.path.join(BASE_DIR, 'data', 'faces', cls.student_b_id, 'face_1.png'))
-        
-        # Define face C canvas for registered student C (Ahsas Singh)
-        face_c = np.ones((128, 128, 3), dtype=np.uint8) * 180
-        cv2.ellipse(face_c, (64, 64), (45, 55), 0, 0, 360, (140, 160, 210), -1)
-        cv2.ellipse(face_c, (64, 30), (46, 25), 0, 0, 360, (30, 30, 30), -1)
-        cv2.circle(face_c, (46, 52), 6, (255, 255, 255), -1)
-        cv2.circle(face_c, (82, 52), 6, (255, 255, 255), -1)
-        cv2.circle(face_c, (46, 52), 3, (20, 20, 20), -1)
-        cv2.circle(face_c, (82, 52), 3, (20, 20, 20), -1)
-        cv2.line(face_c, (38, 44), (54, 44), (30, 30, 30), 2)
-        cv2.line(face_c, (74, 44), (90, 44), (30, 30, 30), 2)
-        cv2.line(face_c, (64, 55), (64, 75), (100, 120, 160), 2)
-        cv2.line(face_c, (60, 75), (68, 75), (100, 120, 160), 2)
-        cv2.ellipse(face_c, (64, 92), (18, 8), 0, 0, 180, (60, 70, 140), -1)
-        cls.face_c = face_c
-        
+        cls.face_c = cv2.imread(os.path.join(BASE_DIR, 'data', 'faces', cls.student_c_id, 'face_1.png'))
+        cls.face_d = cv2.imread(os.path.join(BASE_DIR, 'data', 'faces', cls.student_d_id, 'face_1.png'))
+        cls.face_synthetic = cv2.imread(os.path.join(BASE_DIR, 'data', 'faces', cls.synthetic_id, 'face_1.png'))
+
         assert cls.face_a is not None, f"Face A not found for {cls.student_a_id}"
         assert cls.face_b is not None, f"Face B not found for {cls.student_b_id}"
         assert cls.face_c is not None, f"Face C not found for {cls.student_c_id}"
+        assert cls.face_d is not None, f"Face D not found for {cls.student_d_id}"
 
     def setUp(self):
-        # Reset temporal tracker before each test
         main.temporal_tracker.reset()
 
-    # -------------------------------------------------------------
-    # TEST 1: No person in front of camera
-    # -------------------------------------------------------------
     def test_01_no_person_empty_frame(self):
-        print("\n--- Running TEST 1: No person in front of camera ---")
         empty_frame = np.zeros((480, 640, 3), dtype=np.uint8)
-        b64_frame = face_rec.cv2_to_base64(empty_frame)
-        
-        res = main.process_frame({"frame": b64_frame})
+        res = main.process_frame({"frame": face_rec.cv2_to_base64(empty_frame)})
         self.assertFalse(res["face_detected"])
+        self.assertEqual(res["faces_count"], 0)
         self.assertEqual(len(res["recognitions"]), 0)
         self.assertIsNone(res["recognition"])
-        print("[PASS] TEST 1: Empty frame correctly outputs no face detected and no attendance.")
 
-    # -------------------------------------------------------------
-    # TEST 2: Random object in front of camera
-    # -------------------------------------------------------------
     def test_02_random_object_in_camera(self):
-        print("\n--- Running TEST 2: Random object in front of camera ---")
-        # 1. Random noise frame
         noise_frame = np.random.randint(0, 256, (480, 640, 3), dtype=np.uint8)
-        b64_noise = face_rec.cv2_to_base64(noise_frame)
-        res_noise = main.process_frame({"frame": b64_noise})
-        
-        # Must not recognize any student
-        recognized_noise = [r for r in res_noise["recognitions"] if r["recognized"]]
-        self.assertEqual(len(recognized_noise), 0)
-        
-        # 2. Frame with drawn non-face object (cup/book)
+        res_noise = main.process_frame({"frame": face_rec.cv2_to_base64(noise_frame)})
+        self.assertEqual(sum(1 for r in res_noise["recognitions"] if r["recognized"]), 0)
+
         obj_frame = np.ones((480, 640, 3), dtype=np.uint8) * 180
         cv2.circle(obj_frame, (320, 240), 90, (40, 40, 40), -1)
         cv2.rectangle(obj_frame, (280, 310), (360, 380), (70, 70, 70), -1)
-        b64_obj = face_rec.cv2_to_base64(obj_frame)
-        res_obj = main.process_frame({"frame": b64_obj})
-        
-        recognized_obj = [r for r in res_obj["recognitions"] if r["recognized"]]
-        self.assertEqual(len(recognized_obj), 0)
-        print("[PASS] TEST 2: Random objects rejected; no student recognized.")
+        res_obj = main.process_frame({"frame": face_rec.cv2_to_base64(obj_frame)})
+        self.assertEqual(sum(1 for r in res_obj["recognitions"] if r["recognized"]), 0)
 
-    # -------------------------------------------------------------
-    # TEST 3: Unknown person's face
-    # -------------------------------------------------------------
-    def test_03_unknown_person_face(self):
-        print("\n--- Running TEST 3: Unknown person's face ---")
-        # Create an unregistered human face pattern / stranger model
-        # Generate face on synthetic eigenspace holdout
-        stranger_crop = np.zeros((128, 128), dtype=np.uint8)
-        # Add head contour, eyes, nose, mouth
-        cv2.ellipse(stranger_crop, (64, 64), (45, 55), 0, 0, 360, 160, -1)
-        cv2.circle(stranger_crop, (46, 50), 6, 40, -1)
-        cv2.circle(stranger_crop, (82, 50), 6, 40, -1)
-        cv2.ellipse(stranger_crop, (64, 88), (20, 8), 0, 0, 180, 30, -1)
-        
-        stranger_crop = cv2.equalizeHist(stranger_crop)
-        sid, dist, conf = main.recognizer.predict(stranger_crop, threshold=0.50)
-        
-        self.assertIsNone(sid, f"Stranger face was falsely recognized as '{sid}'")
-        self.assertLess(conf, 0.50)
-        print(f"[PASS] TEST 3: Unknown stranger face correctly rejected (label={sid}, conf={conf*100:.1f}%).")
+    def test_03_synthetic_cartoon_face_rejected(self):
+        """Real YuNet + SFace pipeline must reject synthetic drawn oval faces."""
+        canvas = np.ones((480, 640, 3), dtype=np.uint8) * 120
+        _place_face_on_canvas(canvas, self.face_synthetic, 140, 220)
+        res = main.process_frame({"frame": face_rec.cv2_to_base64(canvas)})
+        recognized = [r for r in res["recognitions"] if r["recognized"]]
+        self.assertEqual(len(recognized), 0, f"Synthetic cartoon face was falsely recognized: {recognized}")
 
-    # -------------------------------------------------------------
-    # TEST 4: Registered Student A alone
-    # -------------------------------------------------------------
     def test_04_registered_student_a_alone(self):
-        print("\n--- Running TEST 4: Registered Student A alone ---")
-        frame = np.zeros((480, 640, 3), dtype=np.uint8)
-        # Place Student A in center
-        h, w = self.face_a.shape[:2]
-        frame[150:150+h, 240:240+w] = self.face_a
-        
-        b64 = face_rec.cv2_to_base64(frame)
-        res = main.process_frame({"frame": b64})
-        
+        frame = np.ones((480, 640, 3), dtype=np.uint8) * 90
+        _place_face_on_canvas(frame, self.face_a, 140, 220)
+        res = main.process_frame({"frame": face_rec.cv2_to_base64(frame)})
         self.assertTrue(res["face_detected"])
         recognized = [r for r in res["recognitions"] if r["recognized"]]
         self.assertEqual(len(recognized), 1)
         self.assertEqual(recognized[0]["student_id"], self.student_a_id)
-        print(f"[PASS] TEST 4: Student A correctly recognized alone ({recognized[0]['name']}, conf={recognized[0]['confidence']}).")
 
-    # -------------------------------------------------------------
-    # TEST 5: Registered Student B alone
-    # -------------------------------------------------------------
     def test_05_registered_student_b_alone(self):
-        print("\n--- Running TEST 5: Registered Student B alone ---")
-        frame = np.zeros((480, 640, 3), dtype=np.uint8)
-        h, w = self.face_b.shape[:2]
-        frame[150:150+h, 240:240+w] = self.face_b
-        
-        b64 = face_rec.cv2_to_base64(frame)
-        res = main.process_frame({"frame": b64})
-        
+        frame = np.ones((480, 640, 3), dtype=np.uint8) * 90
+        _place_face_on_canvas(frame, self.face_b, 140, 220)
+        res = main.process_frame({"frame": face_rec.cv2_to_base64(frame)})
         self.assertTrue(res["face_detected"])
         recognized = [r for r in res["recognitions"] if r["recognized"]]
         self.assertEqual(len(recognized), 1)
         self.assertEqual(recognized[0]["student_id"], self.student_b_id)
-        print(f"[PASS] TEST 5: Student B correctly recognized alone ({recognized[0]['name']}, conf={recognized[0]['confidence']}).")
 
-    # -------------------------------------------------------------
-    # TEST 6: Student A + Student B together in frame
-    # -------------------------------------------------------------
-    def test_06_student_a_and_b_together(self):
-        print("\n--- Running TEST 6: Student A + Student B together ---")
-        frame = np.zeros((480, 640, 3), dtype=np.uint8)
-        ha, wa = self.face_a.shape[:2]
-        hb, wb = self.face_b.shape[:2]
-        
-        # Place Student A on left side, Student B on right side
-        frame[150:150+ha, 80:80+wa] = self.face_a
-        frame[150:150+hb, 400:400+wb] = self.face_b
-        
-        b64 = face_rec.cv2_to_base64(frame)
-        res = main.process_frame({"frame": b64})
-        
-        self.assertTrue(res["face_detected"])
+    def test_06_two_real_students_together(self):
+        frame = np.ones((480, 640, 3), dtype=np.uint8) * 90
+        _place_face_on_canvas(frame, self.face_a, 140, 60)
+        _place_face_on_canvas(frame, self.face_b, 140, 380)
+        res = main.process_frame({"frame": face_rec.cv2_to_base64(frame)})
         self.assertEqual(res["faces_count"], 2)
-        
+        self.assertEqual(res["recognized_count"], 2)
+        self.assertEqual(res["unknown_count"], 0)
         recognized_sids = {r["student_id"] for r in res["recognitions"] if r["recognized"]}
-        self.assertIn(self.student_a_id, recognized_sids)
-        self.assertIn(self.student_b_id, recognized_sids)
-        print(f"[PASS] TEST 6: Both Student A & B independently detected and recognized ({recognized_sids}).")
+        self.assertEqual(recognized_sids, {self.student_a_id, self.student_b_id})
 
-    # -------------------------------------------------------------
-    # TEST 7: Student A + Unknown person
-    # -------------------------------------------------------------
-    def test_07_student_a_and_unknown_person(self):
-        print("\n--- Running TEST 7: Student A + Unknown person ---")
-        frame = np.zeros((480, 640, 3), dtype=np.uint8)
-        ha, wa = self.face_a.shape[:2]
-        frame[150:150+ha, 80:80+wa] = self.face_a
-        
-        # Add stranger face on right
-        stranger_crop = np.zeros((128, 128, 3), dtype=np.uint8)
-        cv2.ellipse(stranger_crop, (64, 64), (45, 55), 0, 0, 360, (150, 150, 150), -1)
-        cv2.circle(stranger_crop, (46, 50), 6, (30, 30, 30), -1)
-        cv2.circle(stranger_crop, (82, 50), 6, (30, 30, 30), -1)
-        frame[150:150+128, 400:400+128] = stranger_crop
-        
-        b64 = face_rec.cv2_to_base64(frame)
-        res = main.process_frame({"frame": b64})
-        
+    def test_07_student_a_and_unknown_cartoon(self):
+        frame = np.ones((480, 640, 3), dtype=np.uint8) * 90
+        _place_face_on_canvas(frame, self.face_a, 140, 60)
+        _place_face_on_canvas(frame, self.face_synthetic, 140, 380)
+        res = main.process_frame({"frame": face_rec.cv2_to_base64(frame)})
         recognized = [r for r in res["recognitions"] if r["recognized"]]
-        unknowns = [r for r in res["recognitions"] if not r["recognized"]]
-        
-        # Exactly Student A recognized, and stranger is either unknown or rejected
-        self.assertTrue(any(r["student_id"] == self.student_a_id for r in recognized))
-        for u in unknowns:
-            self.assertIsNone(u["student_id"])
-            self.assertEqual(u["student_name"], "Unknown")
-        print("[PASS] TEST 7: Student A recognized while stranger remains Unknown.")
+        self.assertEqual(len(recognized), 1)
+        self.assertEqual(recognized[0]["student_id"], self.student_a_id)
+        for u in res["recognitions"]:
+            if not u["recognized"]:
+                self.assertIsNone(u["student_id"])
+                self.assertEqual(u["student_name"], "Unknown")
 
-    # -------------------------------------------------------------
-    # TEST 8: Three registered students together
-    # -------------------------------------------------------------
-    def test_08_three_registered_students_together(self):
-        print("\n--- Running TEST 8: Three registered students together ---")
-        frame = np.zeros((480, 640, 3), dtype=np.uint8)
-        
-        # Place 3 registered faces at native 128x128 resolution across the frame
-        frame[150:150+128, 80:80+128] = self.face_a
-        frame[150:150+128, 260:260+128] = self.face_b
-        frame[150:150+128, 440:440+128] = self.face_c
-        
-        b64 = face_rec.cv2_to_base64(frame)
-        res = main.process_frame({"frame": b64})
-        
-        self.assertEqual(res["faces_count"], 3)
-        recognized_sids = {r["student_id"] for r in res["recognitions"] if r["recognized"]}
-        self.assertIn(self.student_a_id, recognized_sids)
-        self.assertIn(self.student_b_id, recognized_sids)
-        self.assertIn(self.student_c_id, recognized_sids)
-        print(f"[PASS] TEST 8: All 3 registered students recognized simultaneously ({recognized_sids}).")
+    def test_08_four_real_students_simultaneously(self):
+        """Detect and accurately identify ALL 4 real enrolled students in a single wide frame."""
+        frame = np.ones((480, 960, 3), dtype=np.uint8) * 90
+        _place_face_on_canvas(frame, self.face_a, 140, 30)
+        _place_face_on_canvas(frame, self.face_b, 140, 260)
+        _place_face_on_canvas(frame, self.face_c, 140, 490)
+        _place_face_on_canvas(frame, self.face_d, 140, 720)
+        res = main.process_frame({"frame": face_rec.cv2_to_base64(frame)})
+        self.assertEqual(res["faces_count"], 4, f"Expected 4 faces, got {res['faces_count']}")
+        self.assertEqual(res["recognized_count"], 4, f"Expected 4 recognized, got {res['recognitions']}")
+        sids = {r["student_id"] for r in res["recognitions"] if r["recognized"]}
+        self.assertEqual(sids, {self.student_a_id, self.student_b_id, self.student_c_id, self.student_d_id})
 
-    # -------------------------------------------------------------
-    # TEST 9: Photo/image of a registered student shown to camera
-    # -------------------------------------------------------------
-    def test_09_photo_attack_documentation(self):
-        print("\n--- Running TEST 9: Photo attack assessment & documentation ---")
-        # Simulating a 2D photograph attack of Student A
-        photo_attack = self.face_a.copy()
-        sid, dist, conf = main.recognizer.predict(cv2.cvtColor(photo_attack, cv2.COLOR_BGR2GRAY), threshold=0.50)
-        
-        # Standard 2D face recognition alone matches face textures
-        print(f"  [ASSESSMENT] 2D Photo match result: sid={sid}, conf={conf*100:.1f}%")
-        print("  [DOCUMENTATION] Normal 2D Eigenface/PCA recognition processes pixel textures;")
-        print("  it inherently cannot distinguish a live 3D face from a static 2D printout or screen.")
-        print("  Our YuNet landmark extractor tracks facial coordinates across video frames.")
-        print("  Full production protection against photo/screen spoofing requires 3D depth sensors,")
-        print("  IR cameras, or active challenge-response (eye blink / head rotation verification).")
-        self.assertEqual(sid, self.student_a_id)
-        print("[PASS] TEST 9: Photo presentation test assessed and limitations documented.")
+    def test_09_robustness_under_tilt_shift_dark_flip_blur(self):
+        """SFace must accurately recognize real faces even under pose, shift, lighting, flip, and blur."""
+        for sid, face in [
+            (self.student_a_id, self.face_a),
+            (self.student_b_id, self.face_b),
+            (self.student_c_id, self.face_c),
+            (self.student_d_id, self.face_d),
+        ]:
+            h, w = face.shape[:2]
+            variants = {
+                "rot12": cv2.warpAffine(face, cv2.getRotationMatrix2D((w / 2, h / 2), 12, 1.0), (w, h), borderMode=cv2.BORDER_REPLICATE),
+                "shift10": cv2.warpAffine(face, np.float32([[1, 0, 10], [0, 1, 8]]), (w, h), borderMode=cv2.BORDER_REPLICATE),
+                "dark50": np.clip(face.astype(np.float32) * 0.5, 0, 255).astype(np.uint8),
+                "flip": cv2.flip(face, 1),
+                "blur": cv2.GaussianBlur(face, (5, 5), 0),
+            }
+            for tag, im in variants.items():
+                pred, dist, conf = main.recognizer.predict(im, threshold=0.55)
+                self.assertEqual(pred, sid, f"{sid} failed on variant {tag}: pred={pred}, conf={conf:.3f}")
 
-    # -------------------------------------------------------------
-    # TEST 10: Student A leaves the frame
-    # -------------------------------------------------------------
     def test_10_student_leaves_frame(self):
-        print("\n--- Running TEST 10: Student leaves frame ---")
-        # Frame 1: Student A present
-        frame1 = np.zeros((480, 640, 3), dtype=np.uint8)
-        ha, wa = self.face_a.shape[:2]
-        frame1[150:150+ha, 240:240+wa] = self.face_a
+        frame1 = np.ones((480, 640, 3), dtype=np.uint8) * 90
+        _place_face_on_canvas(frame1, self.face_a, 140, 220)
         res1 = main.process_frame({"frame": face_rec.cv2_to_base64(frame1)})
         self.assertTrue(res1["face_detected"])
-        
-        # Frame 2: Student A leaves -> empty room
-        frame2 = np.zeros((480, 640, 3), dtype=np.uint8)
-        res2 = main.process_frame({"frame": face_rec.cv2_to_base64(frame2)})
+
+        empty = np.zeros((480, 640, 3), dtype=np.uint8)
+        res2 = main.process_frame({"frame": face_rec.cv2_to_base64(empty)})
         self.assertFalse(res2["face_detected"])
-        self.assertEqual(len(res2["recognitions"]), 0)
+        self.assertEqual(res2["faces_count"], 0)
         self.assertIsNone(res2["recognition"])
-        
-        # Frame 3: Random object placed in scene
-        frame3 = np.zeros((480, 640, 3), dtype=np.uint8)
-        cv2.rectangle(frame3, (200, 200), (350, 350), (120, 120, 120), -1)
-        res3 = main.process_frame({"frame": face_rec.cv2_to_base64(frame3)})
-        recognized3 = [r for r in res3["recognitions"] if r["recognized"]]
-        self.assertEqual(len(recognized3), 0)
-        print("[PASS] TEST 10: Leaving frame immediately clears identity; no lingering or fallback on objects.")
 
-    # -------------------------------------------------------------
-    # TEST 11: Two students cross/overlap temporarily
-    # -------------------------------------------------------------
     def test_11_two_students_crossing(self):
-        print("\n--- Running TEST 11: Two students crossing/overlapping ---")
-        # Frame 1: A on left (x=100), B on right (x=400)
-        frame1 = np.zeros((480, 640, 3), dtype=np.uint8)
-        frame1[150:150+128, 100:100+128] = self.face_a
-        frame1[150:150+128, 400:400+128] = self.face_b
-        res1 = main.process_frame({"frame": face_rec.cv2_to_base64(frame1)})
-        
-        sids1 = {r["student_id"] for r in res1["recognitions"] if r["recognized"]}
-        self.assertIn(self.student_a_id, sids1)
-        self.assertIn(self.student_b_id, sids1)
-        
-        # Frame 2: Swapped positions (A on right x=400, B on left x=100)
-        frame2 = np.zeros((480, 640, 3), dtype=np.uint8)
-        frame2[150:150+128, 100:100+128] = self.face_b
-        frame2[150:150+128, 400:400+128] = self.face_a
-        res2 = main.process_frame({"frame": face_rec.cv2_to_base64(frame2)})
-        
-        # Verify both are still recognized correctly at their new positions without identity mixup
-        for r in res2["recognitions"]:
-            if r["box"][0] < 250:
-                self.assertEqual(r["student_id"], self.student_b_id)
-            elif r["box"][0] >= 250:
-                self.assertEqual(r["student_id"], self.student_a_id)
-                
-        print("[PASS] TEST 11: Crossed students maintain distinct independent identities without mixup.")
-
-    # -------------------------------------------------------------
-    # TEST 12: Attendance recorded once per session/day
-    # -------------------------------------------------------------
-    def test_12_attendance_recorded_once(self):
-        print("\n--- Running TEST 12: Attendance uniqueness & temporal stabilization ---")
         today_str = database.get_ist_today().isoformat()
         conn = database.get_db_connection()
+        prev_rows = conn.execute(
+            'SELECT student_id, date, time, confidence, status FROM attendance WHERE student_id IN (?, ?) AND date = ?',
+            (self.student_a_id, self.student_b_id, today_str),
+        ).fetchall()
+        conn.close()
+        prev_cache = main._last_saved_cache
+        try:
+            frame1 = np.ones((480, 640, 3), dtype=np.uint8) * 90
+            _place_face_on_canvas(frame1, self.face_a, 140, 60)
+            _place_face_on_canvas(frame1, self.face_b, 140, 380)
+            res1 = main.process_frame({"frame": face_rec.cv2_to_base64(frame1)})
+            self.assertEqual({r["student_id"] for r in res1["recognitions"]}, {self.student_a_id, self.student_b_id})
+
+            frame2 = np.ones((480, 640, 3), dtype=np.uint8) * 90
+            _place_face_on_canvas(frame2, self.face_b, 140, 60)
+            _place_face_on_canvas(frame2, self.face_a, 140, 380)
+            res2 = main.process_frame({"frame": face_rec.cv2_to_base64(frame2)})
+            for r in res2["recognitions"]:
+                if r["box"][0] < 250:
+                    self.assertEqual(r["student_id"], self.student_b_id)
+                else:
+                    self.assertEqual(r["student_id"], self.student_a_id)
+        finally:
+            conn = database.get_db_connection()
+            conn.execute(
+                'DELETE FROM attendance WHERE student_id IN (?, ?) AND date = ?',
+                (self.student_a_id, self.student_b_id, today_str),
+            )
+            for row in prev_rows:
+                conn.execute(
+                    'INSERT INTO attendance (student_id, date, time, confidence, status) VALUES (?, ?, ?, ?, ?)',
+                    (row['student_id'], row['date'], row['time'], row['confidence'], row['status']),
+                )
+            conn.commit()
+            conn.close()
+            main._last_saved_cache = prev_cache
+
+    def test_12_temporal_stabilization_no_overwrite_and_last_saved(self):
+        """2 consecutive frames required to save; never duplicates or overwrites original timestamp; last_saved updates."""
+        today_str = database.get_ist_today().isoformat()
+        conn = database.get_db_connection()
+        prev_row = conn.execute(
+            'SELECT date, time, confidence, status FROM attendance WHERE student_id = ? AND date = ?',
+            (self.student_a_id, today_str),
+        ).fetchone()
         conn.execute('DELETE FROM attendance WHERE student_id = ? AND date = ?', (self.student_a_id, today_str))
         conn.commit()
         conn.close()
-        
-        frame = np.zeros((480, 640, 3), dtype=np.uint8)
-        frame[150:150+128, 240:240+128] = self.face_a
-        b64 = face_rec.cv2_to_base64(frame)
-        
-        # Frame 1: First observation (streak = 1, required = 2) -> Not marked yet
-        main.process_frame({"frame": b64})
-        conn = database.get_db_connection()
-        row1 = conn.execute('SELECT COUNT(*) FROM attendance WHERE student_id = ? AND date = ?', (self.student_a_id, today_str)).fetchone()
-        self.assertEqual(row1[0], 0, "Single glitch frame should not immediately mark attendance")
-        
-        # Frame 2: Second consecutive observation (streak = 2) -> Confirmed & marked!
-        main.process_frame({"frame": b64})
-        row2 = conn.execute('SELECT COUNT(*) FROM attendance WHERE student_id = ? AND date = ?', (self.student_a_id, today_str)).fetchone()
-        self.assertEqual(row2[0], 1, "Stabilized recognition must record attendance")
-        
-        # Frame 3..10: Continuing frames must not duplicate attendance
-        for _ in range(8):
-            main.process_frame({"frame": b64})
-            
-        row_final = conn.execute('SELECT COUNT(*) FROM attendance WHERE student_id = ? AND date = ?', (self.student_a_id, today_str)).fetchone()
-        conn.close()
-        self.assertEqual(row_final[0], 1, "Attendance must remain exactly 1 record for today")
-        print("[PASS] TEST 12: Temporal stabilization required 2 frames; attendance recorded exactly once.")
 
-    # -------------------------------------------------------------
-    # TEST 13: Single enrolled student model stranger rejection
-    # (Specific regression test: Unknown face must NEVER match the last registered student)
-    # -------------------------------------------------------------
-    def test_13_single_enrolled_student_stranger_rejection(self):
-        print("\n--- Running TEST 13: Single student enrolled stranger rejection ---")
+        prev_cache = main._last_saved_cache
+        try:
+            frame = np.ones((480, 640, 3), dtype=np.uint8) * 90
+            _place_face_on_canvas(frame, self.face_a, 140, 220)
+            b64 = face_rec.cv2_to_base64(frame)
+
+            # Frame 1: Confirming (not saved yet)
+            res1 = main.process_frame({"frame": b64})
+            self.assertEqual(len(res1["newly_marked"]), 0)
+            self.assertFalse(res1["recognitions"][0]["attendance_marked"])
+            conn = database.get_db_connection()
+            self.assertEqual(
+                conn.execute('SELECT COUNT(*) FROM attendance WHERE student_id = ? AND date = ?', (self.student_a_id, today_str)).fetchone()[0],
+                0,
+            )
+
+            # Frame 2: Confirmed & saved!
+            res2 = main.process_frame({"frame": b64})
+            self.assertEqual(len(res2["newly_marked"]), 1)
+            self.assertTrue(res2["recognitions"][0]["attendance_marked"])
+            self.assertIsNotNone(res2["last_saved_attendance"])
+            self.assertEqual(res2["last_saved_attendance"]["student_id"], self.student_a_id)
+            self.assertTrue(res2["last_saved_attendance"]["is_today"])
+
+            saved_time = conn.execute(
+                'SELECT time FROM attendance WHERE student_id = ? AND date = ?',
+                (self.student_a_id, today_str),
+            ).fetchone()['time']
+
+            # Frames 3..6: Must remain already_marked and never overwrite DB row
+            for _ in range(4):
+                res_k = main.process_frame({"frame": b64})
+                self.assertEqual(len(res_k["newly_marked"]), 0)
+                self.assertTrue(res_k["recognitions"][0]["already_marked"])
+
+            # Attempt manual re-mark with different time -> must NOT overwrite!
+            was_saved, rec = database.mark_attendance_if_new(self.student_a_id, 'Present', time_str='23:59', confidence=50.0, date_str=today_str)
+            self.assertFalse(was_saved)
+            self.assertEqual(rec['time'], saved_time)
+
+            cnt = conn.execute('SELECT COUNT(*) FROM attendance WHERE student_id = ? AND date = ?', (self.student_a_id, today_str)).fetchone()[0]
+            self.assertEqual(cnt, 1)
+
+            # Verify get_last_saved_attendance API matches DB
+            last = database.get_last_saved_attendance()
+            self.assertIsNotNone(last)
+            self.assertEqual(last["student_id"], self.student_a_id)
+            self.assertEqual(last["date"], today_str)
+            conn.close()
+        finally:
+            conn = database.get_db_connection()
+            conn.execute('DELETE FROM attendance WHERE student_id = ? AND date = ?', (self.student_a_id, today_str))
+            if prev_row is not None:
+                conn.execute(
+                    'INSERT INTO attendance (student_id, date, time, confidence, status) VALUES (?, ?, ?, ?, ?)',
+                    (self.student_a_id, prev_row['date'], prev_row['time'], prev_row['confidence'], prev_row['status']),
+                )
+            conn.commit()
+            conn.close()
+            main._last_saved_cache = prev_cache
+
+    def test_13_leave_one_real_student_out_stranger_rejection(self):
+        """Every real unenrolled student (including look-alike pair 1001 vs 1012) must be rejected as Unknown."""
+        all_ids = [self.student_a_id, self.student_b_id, self.student_c_id, self.student_d_id]
+        for stranger_id in all_ids:
+            rec = face_rec.SFaceRecognizer()
+            train_imgs = []
+            train_labels = []
+            for sid in all_ids:
+                if sid == stranger_id:
+                    continue
+                for i in range(1, 6):
+                    im = cv2.imread(os.path.join(BASE_DIR, 'data', 'faces', sid, f'face_{i}.png'))
+                    train_imgs.append(im)
+                    train_labels.append(sid)
+            self.assertTrue(rec.train(train_imgs, train_labels))
+
+            stranger_img = cv2.imread(os.path.join(BASE_DIR, 'data', 'faces', stranger_id, 'face_1.png'))
+            pred, _, conf = rec.predict(stranger_img, threshold=0.55)
+            self.assertIsNone(pred, f"Unenrolled real student {stranger_id} falsely matched {pred} (conf={conf:.3f})")
+
+    def test_14_one_to_one_assignment_prevents_duplicate_student(self):
+        """If the same person's face appears twice in one frame, only one face may be assigned that student ID."""
+        frame = np.ones((480, 640, 3), dtype=np.uint8) * 90
+        _place_face_on_canvas(frame, self.face_a, 140, 60)
+        _place_face_on_canvas(frame, self.face_a, 140, 380)
+        res = main.process_frame({"frame": face_rec.cv2_to_base64(frame)})
+        self.assertEqual(res["faces_count"], 2)
+        assigned_a = [r for r in res["recognitions"] if r["student_id"] == self.student_a_id]
+        self.assertEqual(len(assigned_a), 1, "Same student ID must not be assigned to two faces in one frame")
+
+    def test_15_legacy_eigenface_single_student_rejection(self):
         single_rec = face_rec.EigenfaceRecognizer(num_components=20, img_size=(128, 128))
-        
-        # Train model with ONLY Student A (Peeyush Tiwari)
-        photos_a = [cv2.equalizeHist(cv2.imread(os.path.join(BASE_DIR, 'data', 'faces', self.student_a_id, f"face_{i}.png"), cv2.IMREAD_GRAYSCALE)) for i in range(1, 6)]
+        photos_a = [
+            cv2.equalizeHist(cv2.imread(os.path.join(BASE_DIR, 'data', 'faces', self.student_a_id, f'face_{i}.png'), cv2.IMREAD_GRAYSCALE))
+            for i in range(1, 6)
+        ]
         single_rec.train(photos_a, [self.student_a_id] * len(photos_a))
-        
-        # Test 1: Genuine Student A must be recognized
-        sid_a, dist_a, conf_a = single_rec.predict(photos_a[0], threshold=0.50)
+        sid_a, _, conf_a = single_rec.predict(photos_a[0], threshold=0.50)
         self.assertEqual(sid_a, self.student_a_id)
         self.assertGreaterEqual(conf_a, 0.70)
-        
-        # Test 2: Another person's face (Student B / stranger) MUST BE REJECTED
-        stranger_crop = cv2.equalizeHist(cv2.cvtColor(self.face_b, cv2.COLOR_BGR2GRAY))
-        sid_s, dist_s, conf_s = single_rec.predict(stranger_crop, threshold=0.50)
-        self.assertIsNone(sid_s, f"Stranger was falsely recognized as '{sid_s}'! Rejection failed.")
+        stranger = cv2.equalizeHist(cv2.cvtColor(self.face_b, cv2.COLOR_BGR2GRAY))
+        sid_s, _, conf_s = single_rec.predict(stranger, threshold=0.50)
+        self.assertIsNone(sid_s)
         self.assertLess(conf_s, 0.50)
-        print(f"[PASS] TEST 13: Stranger correctly rejected when only 1 student is enrolled (label={sid_s}, conf={conf_s*100:.1f}%).")
 
-    # -------------------------------------------------------------
-    # TEST 14: Multiple unknown strangers together in frame
-    # -------------------------------------------------------------
-    def test_14_multiple_unknown_strangers_together(self):
-        print("\n--- Running TEST 14: Multiple unknown strangers together in frame ---")
-        frame = np.zeros((480, 640, 3), dtype=np.uint8)
-        
-        # Stranger 1: Drawn face with landmarks on left
-        s1 = np.zeros((128, 128, 3), dtype=np.uint8)
-        cv2.ellipse(s1, (64, 64), (45, 55), 0, 0, 360, (160, 160, 160), -1)
-        cv2.circle(s1, (46, 50), 6, (30, 30, 30), -1)
-        cv2.circle(s1, (82, 50), 6, (30, 30, 30), -1)
-        frame[150:150+128, 80:80+128] = s1
-        
-        # Stranger 2: Another face shape on right
-        s2 = np.zeros((128, 128, 3), dtype=np.uint8)
-        cv2.ellipse(s2, (64, 64), (40, 50), 0, 0, 360, (140, 140, 140), -1)
-        cv2.circle(s2, (48, 52), 5, (20, 20, 20), -1)
-        cv2.circle(s2, (80, 52), 5, (20, 20, 20), -1)
-        frame[150:150+128, 400:400+128] = s2
-        
-        b64 = face_rec.cv2_to_base64(frame)
-        res = main.process_frame({"frame": b64})
-        
-        recognized = [r for r in res["recognitions"] if r["recognized"]]
-        self.assertEqual(len(recognized), 0, "No unknown strangers should ever be recognized as registered students")
-        for r in res["recognitions"]:
-            self.assertIsNone(r["student_id"])
-            self.assertEqual(r["student_name"], "Unknown")
-        print("[PASS] TEST 14: Multiple unknown strangers all correctly marked Unknown.")
 
 if __name__ == '__main__':
-    unittest.main()
+    unittest.main(verbosity=2)

@@ -71,6 +71,7 @@ function switchTab(tabId) {
     } else if (tabId === "camera") {
         pageTitle.innerText = "Live Attendance";
         pageSubtitle.innerText = "Real-time AI Face Recognition Attendance Logging";
+        loadLastSavedAttendance();
         loadTodayLog();
     } else if (tabId === "reports") {
         pageTitle.innerText = "Reports & Export";
@@ -80,6 +81,7 @@ function switchTab(tabId) {
         pageTitle.innerText = "Settings & Configuration";
         pageSubtitle.innerText = "Configure face recognition parameters and directories";
         loadSettings();
+        loadModelStatus();
     }
 }
 
@@ -416,7 +418,7 @@ function capturePhoto() {
         return;
     }
     
-    const dataURL = offscreenCanvas.toDataURL("image/jpeg", 0.9);
+    const dataURL = offscreenCanvas.toDataURL("image/jpeg", 0.92);
     capturedPhotos.push(dataURL);
     
     updateCaptureProgress();
@@ -609,11 +611,7 @@ function startHardwareAttendanceFeed() {
                     img.src = data.annotated_frame;
                 }
                 
-                const allRecs = data.recognitions || (data.recognition ? [data.recognition] : []);
-                const recList = allRecs.filter(r => r.recognized && r.student_id);
-                if (recList.length > 0) {
-                    handleRecognitions(recList);
-                }
+                handleFrameResult(data);
             }
         } catch (e) {
             console.error("Hardware att stream error:", e);
@@ -665,7 +663,7 @@ function startProcessingFrames() {
         hCtx.scale(-1, 1);
         hCtx.drawImage(video, 0, 0, hiddenCanvas.width, hiddenCanvas.height);
         hCtx.setTransform(1, 0, 0, 1, 0, 0);
-        const dataURL = hiddenCanvas.toDataURL("image/jpeg", 0.85); // Crisp quality for facial features
+        const dataURL = hiddenCanvas.toDataURL("image/jpeg", 0.88); // Crisp quality for facial landmarks
         
         isProcessing = true;
         try {
@@ -685,12 +683,7 @@ function startProcessingFrames() {
                 img.src = data.annotated_frame;
             }
             
-            // Display success notification overlay ONLY for recognized faces
-            const allRecs = data.recognitions || (data.recognition ? [data.recognition] : []);
-            const recList = allRecs.filter(r => r.recognized && r.student_id);
-            if (recList.length > 0) {
-                handleRecognitions(recList);
-            }
+            handleFrameResult(data);
         } catch (err) {
             console.error("Frame processing error:", err);
         } finally {
@@ -781,52 +774,143 @@ function simulateAttendanceFeed() {
 
 let successAlertTimeout = null;
 const recentAlerts = new Map();
+let todayMarkedCount = 0;
+let todayTotalCount = 0;
+let liveStatusText = "Waiting for camera";
 
-function handleRecognitions(recList) {
-    if (!recList || recList.length === 0) return;
-    
-    // Refresh today's logs dynamically in sidebar
-    loadTodayLog();
-    
-    const now = Date.now();
-    // Filter matches that are recognized and not within individual student cooldown (6 seconds)
-    const activeMatches = recList.filter(rec => {
-        if (!rec.recognized || !rec.student_id) return false;
-        const lastTime = recentAlerts.get(rec.student_id) || 0;
-        return (now - lastTime >= 6000);
-    });
-    
-    if (activeMatches.length === 0) return;
-    
-    activeMatches.forEach(rec => {
-        recentAlerts.set(rec.student_id, now);
-        showToast(`Attendance marked: ${rec.name} (${rec.confidence})`, "success");
-    });
-    
+function getInitials(name) {
+    if (!name) return "--";
+    return name.trim().split(/\s+/).map(n => n[0]).join("").substring(0, 2).toUpperCase();
+}
+
+function updateLiveSummaryFooter() {
+    const summaryText = document.getElementById("log-summary-text");
+    if (!summaryText) return;
+    summaryText.innerText = `${liveStatusText} · ${todayMarkedCount}/${todayTotalCount} marked today`;
+}
+
+function renderLastSavedAttendance(record) {
+    const badgeEl = document.getElementById("last-saved-date-badge");
+    const initialsEl = document.getElementById("last-saved-initials");
+    const nameEl = document.getElementById("last-saved-name");
+    const idEl = document.getElementById("last-saved-id");
+    const statusEl = document.getElementById("last-saved-status");
+    const timeEl = document.getElementById("last-saved-time");
+
+    if (!nameEl || !badgeEl) return;
+
+    if (!record) {
+        badgeEl.innerText = "None";
+        badgeEl.classList.remove("is-today");
+        initialsEl.innerText = "--";
+        nameEl.innerText = "No saved attendance yet";
+        idEl.innerText = "Waiting for first verified scan";
+        statusEl.className = "status-badge absent";
+        statusEl.innerText = "—";
+        timeEl.innerText = "—";
+        return;
+    }
+
+    badgeEl.innerText = record.is_today ? "Today" : record.date;
+    badgeEl.classList.toggle("is-today", Boolean(record.is_today));
+    initialsEl.innerText = getInitials(record.name);
+    nameEl.innerText = record.name;
+    idEl.innerText = `${record.student_id}${record.confidence && record.confidence !== "—" ? ` · ${record.confidence}` : ""}`;
+    const st = record.status || "Present";
+    statusEl.className = `status-badge ${st.toLowerCase()}`;
+    statusEl.innerText = st;
+    timeEl.innerText = record.time || "—";
+}
+
+async function loadLastSavedAttendance() {
+    try {
+        const response = await fetch(`${API_URL}/api/attendance/last`);
+        if (!response.ok) return;
+        const data = await response.json();
+        renderLastSavedAttendance(data.last_saved || null);
+    } catch (err) {
+        console.error("Failed to fetch last saved attendance:", err);
+    }
+}
+
+function handleFrameResult(data) {
+    if (!data) return;
+
+    // Keep live multi-face detection summary accurate every frame
+    const totalFaces = Number(data.faces_count || 0);
+    const recCount = Number(data.recognized_count || 0);
+    const unkCount = Number(data.unknown_count || 0);
+
+    if (totalFaces === 0) {
+        liveStatusText = "No face in view";
+    } else {
+        liveStatusText = `Detected ${totalFaces} face${totalFaces !== 1 ? "s" : ""} (${recCount} matched, ${unkCount} unknown)`;
+    }
+    updateLiveSummaryFooter();
+
+    // Immediately keep Last Saved Attendance card synced with backend DB
+    if (data.last_saved_attendance !== undefined) {
+        renderLastSavedAttendance(data.last_saved_attendance);
+    }
+
+    const newlyMarked = Array.isArray(data.newly_marked) ? data.newly_marked : [];
+    const allRecs = Array.isArray(data.recognitions) ? data.recognitions : (data.recognition ? [data.recognition] : []);
+    const recognizedRecs = allRecs.filter(r => r && r.recognized && r.student_id);
+
+    // Refresh today's log ONLY when a record was genuinely saved to SQLite
+    if (newlyMarked.length > 0) {
+        loadTodayLog();
+        showAttendanceAlert(newlyMarked, false);
+        newlyMarked.forEach(rec => {
+            recentAlerts.set(rec.student_id, Date.now());
+            showToast(`Attendance saved: ${rec.name} (${rec.status} at ${rec.time})`, "success");
+        });
+        return;
+    }
+
+    // For already-marked students, show a subtle status update only after cooldown without pretending it was just saved
+    if (recognizedRecs.length > 0) {
+        const now = Date.now();
+        const readyAlready = recognizedRecs.filter(rec => {
+            if (!rec.already_marked) return false;
+            const lastTime = recentAlerts.get(rec.student_id) || 0;
+            return (now - lastTime >= 8000);
+        });
+        if (readyAlready.length > 0) {
+            readyAlready.forEach(rec => recentAlerts.set(rec.student_id, now));
+            showAttendanceAlert(readyAlready, true);
+        }
+    }
+}
+
+function showAttendanceAlert(records, alreadyMarked) {
+    if (!records || records.length === 0) return;
+
     const alertBox = document.getElementById("scan-success-alert");
     const nameEl = document.getElementById("success-student-info");
-    const timeEl = document.getElementById("success-time");
-    const confEl = document.getElementById("success-conf");
-    
-    if (activeMatches.length === 1) {
-        const match = activeMatches[0];
-        nameEl.innerText = `${match.name} — ${match.student_id}`;
-        timeEl.innerText = match.time || new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-        confEl.innerText = match.confidence;
+    const metaEl = document.getElementById("success-student-meta");
+
+    if (records.length === 1) {
+        const r = records[0];
+        const t = r.saved_time || r.time || "—";
+        const st = (r.saved_status || r.status || "Present").toLowerCase();
+        nameEl.innerText = `${r.name} — ${r.student_id}`;
+        if (alreadyMarked) {
+            metaEl.innerText = `Already marked ${st} today at ${t} · Match ${r.confidence}`;
+        } else {
+            metaEl.innerText = `Saved ${st} at ${t} · Match ${r.confidence}`;
+        }
     } else {
-        nameEl.innerText = activeMatches.map(m => `${m.name} (${m.student_id})`).join(" & ");
-        timeEl.innerText = activeMatches[0].time || new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-        confEl.innerText = activeMatches.map(m => `${m.name.split(' ')[0]}: ${m.confidence}`).join(" · ");
+        nameEl.innerText = records.map(r => `${r.name} (${r.student_id})`).join(" & ");
+        const verb = alreadyMarked ? "Already marked" : "Saved";
+        metaEl.innerText = `${verb}: ` + records.map(r => `${r.name.split(" ")[0]} (${r.saved_time || r.time || "—"}, ${r.confidence})`).join(" · ");
     }
-    
+
     alertBox.style.display = "flex";
     alertBox.style.opacity = "1";
     alertBox.style.transform = "translateY(0)";
-    
-    // Clear existing timeout
+
     if (successAlertTimeout) clearTimeout(successAlertTimeout);
-    
-    // Hide alert after 4.5 seconds
     successAlertTimeout = setTimeout(() => {
         alertBox.style.opacity = "0";
         alertBox.style.transform = "translateY(10px)";
@@ -837,6 +921,17 @@ function handleRecognitions(recList) {
             alertBox.style.transform = "translateY(0)";
         }, 400);
     }, 4500);
+}
+
+function handleRecognitions(recList) {
+    if (!recList || recList.length === 0) return;
+    handleFrameResult({
+        faces_count: recList.length,
+        recognized_count: recList.filter(r => r.recognized).length,
+        unknown_count: recList.filter(r => !r.recognized).length,
+        newly_marked: recList.filter(r => r.attendance_marked),
+        recognitions: recList,
+    });
 }
 
 function triggerSuccessAlert(matchData) {
@@ -851,15 +946,18 @@ async function loadTodayLog() {
         const data = await response.json();
         
         const logList = document.getElementById("today-log-list");
-        const summaryText = document.getElementById("log-summary-text");
+        const dateChip = document.getElementById("today-log-date");
         
         logList.innerHTML = "";
         
         let presentCount = 0;
         let totalCount = data.length;
+        if (dateChip && data.length > 0 && data[0].date) {
+            dateChip.innerText = data[0].date;
+        }
         
         data.forEach(log => {
-            const initials = log.name.split(" ").map(n => n[0]).join("").substring(0, 2).toUpperCase();
+            const initials = getInitials(log.name);
             const statusClass = log.status.toLowerCase();
             
             if (log.status === "Present" || log.status === "Late") {
@@ -883,7 +981,9 @@ async function loadTodayLog() {
             logList.insertAdjacentHTML("beforeend", logHTML);
         });
         
-        summaryText.innerText = `Recognizing active faces · ${presentCount}/${totalCount} marked`;
+        todayMarkedCount = presentCount;
+        todayTotalCount = totalCount;
+        updateLiveSummaryFooter();
     } catch (err) {
         console.error(err);
         showToast("Error loading logs", "error");
@@ -1036,23 +1136,78 @@ async function saveSettings() {
     }
 }
 
+async function loadModelStatus() {
+    try {
+        const response = await fetch(`${API_URL}/api/model/status`);
+        if (!response.ok) return;
+        const data = await response.json();
+        const engEl = document.getElementById("model-engine-name");
+        const cntEl = document.getElementById("model-enrolled-count");
+        const embEl = document.getElementById("model-emb-count");
+        if (engEl) engEl.innerText = data.engine || "Unknown";
+        if (cntEl) cntEl.innerText = data.enrolled_count ?? 0;
+        if (embEl) embEl.innerText = data.total_embeddings ?? 0;
+    } catch (err) {
+        console.error("Failed to fetch model status:", err);
+    }
+}
+
+async function retrainModel() {
+    const btn = document.getElementById("btn-retrain-model");
+    const originalHTML = btn ? btn.innerHTML : "";
+    if (btn) {
+        btn.disabled = true;
+        btn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> Retraining...`;
+    }
+    try {
+        const response = await fetch(`${API_URL}/api/retrain`, { method: "POST" });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.detail || "Retraining failed.");
+        showToast(data.message || "Model retrained successfully.", "success");
+        await loadModelStatus();
+    } catch (err) {
+        console.error(err);
+        showToast(err.message, "error");
+    } finally {
+        if (btn) {
+            btn.disabled = false;
+            btn.innerHTML = originalHTML;
+        }
+    }
+}
+
+function getISTIsoDate() {
+    const parts = new Intl.DateTimeFormat("en-CA", {
+        timeZone: "Asia/Kolkata",
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+    }).formatToParts(new Date());
+    const map = {};
+    parts.forEach(p => { map[p.type] = p.value; });
+    return `${map.year}-${map.month}-${map.day}`;
+}
+
 // Page Initialization
 window.addEventListener("DOMContentLoaded", () => {
-    // Set date badges to today's date
+    // Set date badges to today's IST date (matches backend database timezone)
     const today = new Date();
-    const options = { day: 'numeric', month: 'long', year: 'numeric' };
-    const dateStr = today.toLocaleDateString('en-US', options);
-    
+    const dateStr = today.toLocaleDateString("en-US", {
+        timeZone: "Asia/Kolkata",
+        day: "numeric",
+        month: "long",
+        year: "numeric",
+    });
+
     const badgeEl = document.getElementById("current-date-badge");
     if (badgeEl) badgeEl.innerText = dateStr;
-    
-    // Set default value for reports date input to today
+
+    // Set default value for reports date input to today's IST date
     const reportDateInput = document.getElementById("report-date-filter");
     if (reportDateInput) {
-        const isoDate = today.toISOString().split("T")[0];
-        reportDateInput.value = isoDate;
+        reportDateInput.value = getISTIsoDate();
     }
-    
+
     // Load initial tab
     switchTab("dashboard");
 });

@@ -7,6 +7,11 @@ if backend_dir not in sys.path:
     sys.path.insert(0, backend_dir)
 
 import datetime
+import shutil
+import time
+import threading
+import cv2
+import numpy as np
 import uvicorn
 from zoneinfo import ZoneInfo
 from fastapi import FastAPI, HTTPException, Body
@@ -31,17 +36,17 @@ os.makedirs(MODELS_DIR, exist_ok=True)
 # Auto-seed bundled models if missing in data/models (e.g. fresh container / empty volume mount)
 bundled_models_dir = os.path.join(backend_dir, 'models')
 if os.path.exists(bundled_models_dir):
-    import shutil
     for mfile in os.listdir(bundled_models_dir):
         target = os.path.join(MODELS_DIR, mfile)
-        if not os.path.exists(target):
+        if not os.path.exists(target) or os.path.getsize(target) == 0:
             try:
                 shutil.copyfile(os.path.join(bundled_models_dir, mfile), target)
                 print(f"[main] Seeded missing model: {mfile}")
             except Exception as e:
                 print(f"[main] Error seeding model {mfile}: {e}")
 
-MODEL_PATH = os.path.join(MODELS_DIR, 'model_pca.npz')
+SFACE_MODEL_PATH = os.path.join(MODELS_DIR, 'model_sface.npz')
+PCA_MODEL_PATH = os.path.join(MODELS_DIR, 'model_pca.npz')
 
 app = FastAPI(title="AI Attendance System API")
 
@@ -54,108 +59,259 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Global recognizer instance
-recognizer = face_rec.EigenfaceRecognizer(num_components=50, img_size=(128, 128))
+# Global recognizer instance: prefer real SFace deep-learning recognizer
+USE_SFACE = face_rec.sface_engine is not None
+if USE_SFACE:
+    recognizer = face_rec.SFaceRecognizer()
+    MODEL_PATH = SFACE_MODEL_PATH
+else:
+    print("[main] WARNING: SFace model unavailable, falling back to EigenfaceRecognizer.")
+    recognizer = face_rec.EigenfaceRecognizer(num_components=50, img_size=(128, 128))
+    MODEL_PATH = PCA_MODEL_PATH
+
+_model_lock = threading.Lock()
+_last_saved_cache = None
+
 
 class TemporalAttendanceTracker:
     """
     Stabilizes face recognition over consecutive frames.
-    Requires an identity to be recognized in at least required_consecutive frames
-    before marking attendance. Prevents single-frame glitches from creating attendance.
-    Also caches attendance marked in the current session/day to avoid repeated DB writes.
+    Requires an identity to be recognized in at least `required_consecutive` frames
+    before saving attendance to SQLite. Prevents single-frame glitches from marking
+    students and avoids redundant DB writes for students already marked today.
     """
-    def __init__(self, required_consecutive=2, timeout_seconds=2.5):
+
+    def __init__(self, required_consecutive=2, timeout_seconds=3.0):
         self.required_consecutive = required_consecutive
         self.timeout_seconds = timeout_seconds
         self.candidate_streaks = {}  # student_id -> {"count": int, "last_seen": float}
-        self.marked_today = set()     # (student_id, date_str)
-        
+        self.marked_today = {}       # (student_id, date_str) -> {"time": str, "status": str}
+        self.current_date = None
+        self._lock = threading.Lock()
+
+    def sync_from_db(self, date_str):
+        """Loads already-marked Present/Late entries for date_str from SQLite."""
+        marked_map = database.get_today_marked_map(date_str)
+        with self._lock:
+            self.current_date = date_str
+            # Keep only entries for current date and populate from DB
+            self.marked_today = {
+                k: v for k, v in self.marked_today.items() if k[1] == date_str
+            }
+            for sid, info in marked_map.items():
+                self.marked_today[(sid, date_str)] = info
+
+    def ensure_date(self, date_str):
+        if self.current_date != date_str:
+            self.sync_from_db(date_str)
+
+    def get_streak(self, sid):
+        with self._lock:
+            data = self.candidate_streaks.get(sid)
+            return int(data["count"]) if data else 0
+
+    def get_marked_info(self, sid, date_str):
+        with self._lock:
+            return self.marked_today.get((sid, date_str))
+
+    def record_marked(self, sid, date_str, time_str, status):
+        with self._lock:
+            self.marked_today[(sid, date_str)] = {"time": time_str, "status": status}
+
     def update(self, recognized_student_ids, today_str):
-        import time
+        """
+        Updates streaks for recognized student IDs in the current frame.
+        Returns list of student_ids that just reached `required_consecutive`
+        and have NOT yet been marked on `today_str`.
+        """
+        self.ensure_date(today_str)
         now = time.time()
         ready_to_mark = []
-        
-        # Age out old streaks
-        stale_keys = [sid for sid, data in self.candidate_streaks.items() if now - data["last_seen"] > self.timeout_seconds]
-        for sid in stale_keys:
-            del self.candidate_streaks[sid]
-            
-        # Update current recognized
-        for sid in recognized_student_ids:
-            if sid not in self.candidate_streaks:
-                self.candidate_streaks[sid] = {"count": 1, "last_seen": now}
-            else:
-                self.candidate_streaks[sid]["count"] += 1
-                self.candidate_streaks[sid]["last_seen"] = now
-                
-            streak = self.candidate_streaks[sid]["count"]
-            already_marked = (sid, today_str) in self.marked_today
-            
-            if streak >= self.required_consecutive and not already_marked:
-                ready_to_mark.append(sid)
-                self.marked_today.add((sid, today_str))
-                
-        # Reset streaks for students not present in this frame
-        current_set = set(recognized_student_ids)
-        for sid in list(self.candidate_streaks.keys()):
-            if sid not in current_set and (sid, today_str) not in self.marked_today:
-                self.candidate_streaks[sid]["count"] = max(0, self.candidate_streaks[sid]["count"] - 1)
-                
+        unique_ids = list(dict.fromkeys(recognized_student_ids))
+
+        with self._lock:
+            # Age out stale streaks
+            stale_keys = [
+                sid for sid, data in self.candidate_streaks.items()
+                if now - data["last_seen"] > self.timeout_seconds
+            ]
+            for sid in stale_keys:
+                del self.candidate_streaks[sid]
+
+            for sid in unique_ids:
+                if sid not in self.candidate_streaks:
+                    self.candidate_streaks[sid] = {"count": 1, "last_seen": now}
+                else:
+                    self.candidate_streaks[sid]["count"] += 1
+                    self.candidate_streaks[sid]["last_seen"] = now
+
+                streak = self.candidate_streaks[sid]["count"]
+                already_marked = (sid, today_str) in self.marked_today
+                if streak >= self.required_consecutive and not already_marked:
+                    ready_to_mark.append(sid)
+
+            # Gradually decay streaks for students absent from this frame
+            current_set = set(unique_ids)
+            for sid in list(self.candidate_streaks.keys()):
+                if sid not in current_set and (sid, today_str) not in self.marked_today:
+                    new_count = max(0, self.candidate_streaks[sid]["count"] - 1)
+                    if new_count == 0:
+                        del self.candidate_streaks[sid]
+                    else:
+                        self.candidate_streaks[sid]["count"] = new_count
+
         return ready_to_mark
 
     def reset(self):
-        self.candidate_streaks.clear()
-        self.marked_today.clear()
+        with self._lock:
+            self.candidate_streaks.clear()
+            self.marked_today.clear()
+            # Set to today so update() doesn't immediately re-populate during isolated tests
+            self.current_date = database.get_ist_today().isoformat()
 
-temporal_tracker = TemporalAttendanceTracker(required_consecutive=2, timeout_seconds=2.5)
 
-def load_and_train_recognizer(force: bool = False):
-    global recognizer
-    # Try loading pre-trained model first if not forced
-    if not force and os.path.exists(MODEL_PATH):
-        if recognizer.load(MODEL_PATH):
-            print("Loaded pre-trained PCA model successfully.")
-            return True
-            
-    # Train a new model from verified database photos
-    print("Training PCA model from verified student database photos...")
+temporal_tracker = TemporalAttendanceTracker(required_consecutive=2, timeout_seconds=3.0)
+
+
+def _resolve_photo_path(raw_path, student_id):
+    if raw_path and os.path.exists(raw_path):
+        return raw_path
+    # Handle Windows-style paths (e.g. D:\...\face_1.png) when running on Linux/Docker
+    fname = raw_path.replace('\\', '/').rstrip('/').split('/')[-1] if raw_path else ""
+    if fname:
+        candidate = os.path.join(FACES_DIR, str(student_id).replace('/', '_').replace('\\', '_'), fname)
+        if os.path.exists(candidate):
+            return candidate
+    return None
+
+
+def _collect_training_images():
+    """
+    Collects student face images from student_photos records in SQLite,
+    preserving full color BGR so SFace gets peak accuracy on new enrollments
+    while supporting legacy grayscale crops transparently.
+    """
     faces_list = []
     labels_list = []
     seen_paths = set()
-    import cv2
-    
-    # Check database records
+
     photos = database.get_all_student_photos()
     for p in photos:
-        path = p['photo_path']
-        sid = p['student_id']
-        
-        # Resolve path if absolute path moved
-        if not os.path.exists(path):
-            fname = os.path.basename(path)
-            candidate = os.path.join(FACES_DIR, sid.replace('/', '_'), fname)
-            if os.path.exists(candidate):
-                path = candidate
-                
+        sid = str(p['student_id'])
+        path = _resolve_photo_path(p['photo_path'], sid)
+        if not path:
+            continue
         real_path = os.path.normpath(os.path.abspath(path))
-        if os.path.exists(path) and real_path not in seen_paths:
-            seen_paths.add(real_path)
-            img = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
-            if img is not None:
-                img_eq = cv2.equalizeHist(img)
-                faces_list.append(img_eq)
-                labels_list.append(sid)
-                
-    if len(faces_list) > 0:
-        if recognizer.train(faces_list, labels_list):
-            recognizer.save(MODEL_PATH)
-            print(f"Model trained successfully on {len(faces_list)} images for {len(set(labels_list))} students and saved.")
-            return True
-    print("Model training skipped or failed (insufficient registered images).")
-    return False
+        if real_path in seen_paths:
+            continue
+        seen_paths.add(real_path)
 
-# Initialize and load model on module load
-load_and_train_recognizer()
+        if USE_SFACE:
+            img = cv2.imread(path, cv2.IMREAD_COLOR)
+            if img is not None and img.size > 0:
+                faces_list.append(img)
+                labels_list.append(sid)
+        else:
+            img = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
+            if img is not None and img.size > 0:
+                faces_list.append(cv2.equalizeHist(img))
+                labels_list.append(sid)
+
+    return faces_list, labels_list
+
+
+def load_and_train_recognizer(force: bool = False):
+    global recognizer, _last_saved_cache
+    with _model_lock:
+        if not force and os.path.exists(MODEL_PATH):
+            if recognizer.load(MODEL_PATH):
+                engine_name = "SFace" if USE_SFACE else "Eigenfaces"
+                if USE_SFACE:
+                    print(
+                        f"[main] Loaded pre-trained {engine_name} model: "
+                        f"{len(recognizer.enrolled_students)} student(s), "
+                        f"{recognizer.total_samples} embedding(s)."
+                    )
+                else:
+                    print("[main] Loaded pre-trained PCA model successfully.")
+                return True
+
+        print(f"[main] Training {'SFace' if USE_SFACE else 'PCA'} model from verified database photos...")
+        faces_list, labels_list = _collect_training_images()
+
+        if len(faces_list) > 0:
+            if USE_SFACE:
+                new_rec = face_rec.SFaceRecognizer()
+                trained = new_rec.train(faces_list, labels_list, allow_unaligned=False)
+                if trained and new_rec.save(MODEL_PATH):
+                    recognizer = new_rec
+                    print(
+                        f"[main] SFace model trained on {new_rec.total_samples} verified face embedding(s) "
+                        f"for {len(new_rec.enrolled_students)} student(s): {new_rec.enrolled_students}"
+                    )
+                    return True
+            else:
+                new_rec = face_rec.EigenfaceRecognizer(num_components=50, img_size=(128, 128))
+                if new_rec.train(faces_list, labels_list) and new_rec.save(MODEL_PATH):
+                    recognizer = new_rec
+                    print(
+                        f"[main] PCA model trained on {len(faces_list)} images "
+                        f"for {len(set(labels_list))} students."
+                    )
+                    return True
+
+        print("[main] Model training skipped or failed (insufficient verified face images).")
+        return False
+
+
+def _refresh_last_saved_cache():
+    global _last_saved_cache
+    _last_saved_cache = database.get_last_saved_attendance()
+    return _last_saved_cache
+
+
+def _get_student_info_map():
+    conn = database.get_db_connection()
+    rows = conn.execute('SELECT student_id, name, course_section FROM students').fetchall()
+    conn.close()
+    return {
+        str(r['student_id']): {
+            'name': r['name'] or str(r['student_id']),
+            'course_section': r['course_section'] or '',
+        }
+        for r in rows
+    }
+
+
+def _draw_face_banner(img, x, y, w, h, line1, line2, color_bgr):
+    """Draws a crisp bounding box and edge-safe 2-line label banner."""
+    img_h, img_w = img.shape[:2]
+    cv2.rectangle(img, (x, y), (x + w, y + h), color_bgr, 2)
+
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    scale1, scale2 = 0.48, 0.40
+    (tw1, th1), _ = cv2.getTextSize(line1, font, scale1, 1)
+    (tw2, th2), _ = cv2.getTextSize(line2, font, scale2, 1)
+    banner_w = max(w, max(tw1, tw2) + 12)
+    banner_h = th1 + th2 + 16
+
+    bx1 = max(0, min(x, img_w - banner_w))
+    bx2 = min(img_w, bx1 + banner_w)
+    if y - banner_h >= 0:
+        by1, by2 = y - banner_h, y
+    else:
+        by1, by2 = min(img_h - banner_h, y + h), min(img_h, y + h + banner_h)
+
+    cv2.rectangle(img, (bx1, by1), (bx2, by2), color_bgr, -1)
+    cv2.putText(img, line1, (bx1 + 6, by1 + th1 + 5), font, scale1, (255, 255, 255), 1, cv2.LINE_AA)
+    cv2.putText(img, line2, (bx1 + 6, by1 + th1 + th2 + 11), font, scale2, (255, 255, 255), 1, cv2.LINE_AA)
+
+
+# Initialize model, temporal tracker, and last-saved cache once on module load
+load_and_train_recognizer(force=False)
+temporal_tracker.sync_from_db(database.get_ist_today().isoformat())
+_refresh_last_saved_cache()
+
 
 # Pydantic schemas
 class RegisterRequest(BaseModel):
@@ -164,6 +320,7 @@ class RegisterRequest(BaseModel):
     course_section: Optional[str] = ""
     photos: List[str]  # 5 base64 encoded images
 
+
 class SettingsUpdateRequest(BaseModel):
     threshold: float
     late_threshold: int
@@ -171,11 +328,10 @@ class SettingsUpdateRequest(BaseModel):
     email_alerts: bool
     database_path: str
 
-# API Routes
 
-@app.on_event("startup")
-def startup_event():
-    load_and_train_recognizer()
+# =====================================================================
+# API Routes
+# =====================================================================
 
 @app.get("/api/dashboard/stats")
 def get_dashboard_stats():
@@ -184,6 +340,7 @@ def get_dashboard_stats():
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
+
 @app.get("/api/attendance/today")
 def get_today_attendance():
     try:
@@ -191,267 +348,433 @@ def get_today_attendance():
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
+
+@app.get("/api/attendance/last")
+def get_last_attendance():
+    """Returns the most recently saved Present/Late attendance record from SQLite."""
+    try:
+        return {"last_saved": database.get_last_saved_attendance()}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/students")
+def list_students():
+    """Lists all students, saved face photo counts, and active recognition enrollment status."""
+    try:
+        enrolled_set = set(recognizer.enrolled_students) if USE_SFACE else set(str(l) for l in (recognizer.labels or []))
+        students = database.get_enrolled_students()
+        for s in students:
+            s["model_enrolled"] = s["student_id"] in enrolled_set
+            if USE_SFACE and s["student_id"] in recognizer.student_embeddings:
+                s["embedding_count"] = int(recognizer.student_embeddings[s["student_id"]].shape[0])
+            else:
+                s["embedding_count"] = s["photo_count"] if s["model_enrolled"] else 0
+        return {
+            "students": students,
+            "enrolled_count": len(enrolled_set),
+            "engine": "SFace" if USE_SFACE else "Eigenfaces",
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/model/status")
+def get_model_status():
+    settings = database.get_settings()
+    req_thresh = float(settings.get("threshold", 0.55))
+    if USE_SFACE:
+        return {
+            "engine": "SFace (Deep Learning 128-D)",
+            "detector": "YuNet (5-point landmarks)",
+            "enrolled_students": recognizer.enrolled_students,
+            "enrolled_count": len(recognizer.enrolled_students),
+            "total_embeddings": recognizer.total_samples,
+            "configured_threshold": req_thresh,
+            "effective_threshold": recognizer.effective_threshold(req_thresh),
+            "model_path": MODEL_PATH,
+        }
+    return {
+        "engine": "Eigenfaces (PCA fallback)",
+        "detector": "YuNet / Haar Cascade",
+        "enrolled_students": sorted(set(str(l) for l in (recognizer.labels or []))),
+        "enrolled_count": len(set(str(l) for l in (recognizer.labels or []))),
+        "total_embeddings": len(recognizer.labels or []),
+        "configured_threshold": req_thresh,
+        "effective_threshold": req_thresh,
+        "model_path": MODEL_PATH,
+    }
+
+
 @app.post("/api/students/register")
 def register_student(req: RegisterRequest):
     if len(req.photos) != 5:
         raise HTTPException(status_code=400, detail="Exactly 5 photos are required.")
-    
+
     sid_clean = req.student_id.strip()
     name_clean = req.name.strip()
     if not sid_clean or not name_clean:
         raise HTTPException(status_code=400, detail="Student ID and Full Name are required.")
-        
+
     safe_sid = sid_clean.replace('/', '_')
     student_dir = os.path.join(FACES_DIR, safe_sid)
-    
-    # 1. Strictly decode and validate each of the 5 photos for valid face presence
-    processed_face_crops = []
-    import cv2
-    import numpy as np
-    
+
+    saved_crops = []
+    extracted_embeddings = []
+
     for idx, b64_img in enumerate(req.photos):
         try:
             img = face_rec.base64_to_cv2(b64_img)
             if img is None or img.size == 0:
-                raise HTTPException(status_code=400, detail=f"Photo {idx+1} could not be decoded. Please provide valid image data.")
-            
-            # Detect faces with registration requirement (min 32x32 px)
-            detected_boxes = face_rec.detect_faces(img, min_size=32, strict_quality=False)
-            
-            if len(detected_boxes) == 0:
                 raise HTTPException(
-                    status_code=400, 
-                    detail=f"No valid face detected in photo {idx+1}. Arbitrary objects or non-faces cannot be registered. Please face the camera directly with good lighting."
+                    status_code=400,
+                    detail=f"Photo {idx + 1} could not be decoded. Please provide valid image data.",
                 )
-            if len(detected_boxes) > 1:
-                # Discard small background noise artifacts if one primary face is dominant
-                largest_box = max(detected_boxes, key=lambda b: b[2] * b[3])
-                max_area = largest_box[2] * largest_box[3]
-                filtered_boxes = [b for b in detected_boxes if (b[2] * b[3]) >= 0.35 * max_area]
-                if len(filtered_boxes) == 1:
-                    detected_boxes = filtered_boxes
+
+            detections = face_rec.detect_faces_with_landmarks(
+                img, min_size=40, score_threshold=0.55, strict_quality=False
+            )
+
+            if len(detections) == 0:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"No clear face detected in photo {idx + 1}. Please face the camera directly with good lighting.",
+                )
+
+            if len(detections) > 1:
+                largest = max(detections, key=lambda d: d["bbox"][2] * d["bbox"][3])
+                max_area = largest["bbox"][2] * largest["bbox"][3]
+                dominant = [d for d in detections if (d["bbox"][2] * d["bbox"][3]) >= 0.35 * max_area]
+                if len(dominant) == 1:
+                    detections = dominant
                 else:
                     raise HTTPException(
-                        status_code=400, 
-                        detail=f"Multiple faces ({len(detected_boxes)}) detected in photo {idx+1}. Exactly one face must be present during registration."
+                        status_code=400,
+                        detail=f"Multiple faces ({len(detections)}) detected in photo {idx + 1}. Only one person should be in frame during registration.",
                     )
-                
-            bbox = detected_boxes[0]
-            face_crop = face_rec.preprocess_face(img, bbox)
-            
-            # Verify crop quality
-            is_valid, reason = face_rec.validate_face_quality(face_crop, min_size=32, min_blur=6.0)
+
+            det = detections[0]
+            bbox = det["bbox"]
+            x, y, bw, bh = bbox
+            raw_crop = img[y:y + bh, x:x + bw]
+            is_valid, reason = face_rec.validate_face_quality(raw_crop, min_size=40, min_blur=8.0)
             if not is_valid:
-                raise HTTPException(status_code=400, detail=f"Photo {idx+1} failed quality check ({reason}). Please capture a clear, non-blurred face.")
-                
-            processed_face_crops.append(face_crop)
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Photo {idx + 1} failed quality check ({reason}). Please hold still with good lighting.",
+                )
+
+            if USE_SFACE:
+                emb = recognizer.extract_embedding(img, face_row=det["row"], bbox=bbox, allow_unaligned=False)
+                if emb is None:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Could not extract facial features from photo {idx + 1}. Please try a clearer frontal photo.",
+                    )
+                extracted_embeddings.append(emb)
+                # Store full-color padded crop so landmarks & color stay intact for future retraining
+                padded_crop = face_rec.extract_padded_face_crop(img, bbox, margin_ratio=0.35)
+                saved_crops.append(padded_crop)
+            else:
+                saved_crops.append(face_rec.preprocess_face(img, bbox))
         except HTTPException:
             raise
         except Exception as e:
-            raise HTTPException(status_code=400, detail=f"Error analyzing registration photo {idx+1}: {str(e)}")
-            
-    # All 5 photos passed strict validation!
-    # Clean previous student photos on disk and database to prevent stale / duplicate data
+            raise HTTPException(status_code=400, detail=f"Error analyzing registration photo {idx + 1}: {str(e)}")
+
+    # Ensure all 5 photos actually belong to the SAME person
+    if USE_SFACE and len(extracted_embeddings) >= 2:
+        is_same, min_sim, mean_sim = recognizer.check_consistency(extracted_embeddings, min_pair_sim=0.363)
+        if not is_same:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Captured photos do not appear to show the same person "
+                    f"(min similarity {min_sim * 100:.1f}%, avg {mean_sim * 100:.1f}%). "
+                    f"Please recapture 5 clear photos of '{name_clean}' alone."
+                ),
+            )
+
+    # All 5 photos verified! Clean previous photos on disk & database
     os.makedirs(student_dir, exist_ok=True)
     for fname in os.listdir(student_dir):
-        if fname.endswith(('.png', '.jpg', '.jpeg')):
+        if fname.lower().endswith(('.png', '.jpg', '.jpeg')):
             try:
                 os.remove(os.path.join(student_dir, fname))
             except Exception:
                 pass
-                
+
     database.delete_student_photos(sid_clean)
-    
-    # Save student in database
+
     success = database.add_student(sid_clean, name_clean, req.course_section)
     if not success:
         raise HTTPException(status_code=500, detail="Failed to save student record to database.")
-        
-    for idx, face_crop in enumerate(processed_face_crops):
-        photo_path = os.path.join(student_dir, f"face_{idx+1}.png")
-        cv2.imwrite(photo_path, face_crop)
+
+    for idx, crop_img in enumerate(saved_crops):
+        photo_path = os.path.join(student_dir, f"face_{idx + 1}.png")
+        cv2.imwrite(photo_path, crop_img)
         database.add_student_photo(sid_clean, photo_path)
-        
-    # Retrain model cleanly with new student photos
+
+    # Retrain cleanly so the new student is immediately active for recognition
     load_and_train_recognizer(force=True)
-    return {"message": f"Student '{name_clean}' registered successfully. 5 verified face encodings saved."}
+    return {
+        "message": f"Student '{name_clean}' registered successfully with 5 verified SFace encodings.",
+        "student_id": sid_clean,
+        "engine": "SFace" if USE_SFACE else "Eigenfaces",
+    }
+
 
 @app.post("/api/process_frame")
 def process_frame(payload: dict = Body(...)):
+    global _last_saved_cache
     frame_b64 = payload.get("frame")
     if not frame_b64:
         raise HTTPException(status_code=400, detail="No frame data provided.")
-        
-    import cv2
+
     try:
         img = face_rec.base64_to_cv2(frame_b64)
-        if img is None:
-            return {"face_detected": False, "faces_count": 0, "recognitions": [], "recognition": None, "annotated_frame": frame_b64}
-            
-        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-        detected_faces = face_rec.detect_faces(img, min_size=32, strict_quality=False)
-        
-        # System settings
+        if img is None or img.size == 0:
+            return {
+                "face_detected": False,
+                "faces_count": 0,
+                "recognized_count": 0,
+                "unknown_count": 0,
+                "newly_marked": [],
+                "last_saved_attendance": _last_saved_cache,
+                "recognitions": [],
+                "recognition": None,
+                "annotated_frame": frame_b64,
+            }
+
+        detections = face_rec.detect_faces_with_landmarks(
+            img, min_size=32, score_threshold=0.55, strict_quality=False
+        )
+
+        # System settings & IST clock
         settings = database.get_settings()
-        threshold_setting = float(settings.get('threshold', 0.50))
+        threshold_setting = float(settings.get('threshold', 0.55))
         late_threshold_mins = int(settings.get('late_threshold', 15))
-        
+
         tz = ZoneInfo("Asia/Kolkata")
         now = datetime.datetime.now(tz)
         today_str = database.get_ist_today().isoformat()
         class_start = now.replace(hour=10, minute=15, second=0, microsecond=0)
         late_cutoff = class_start + datetime.timedelta(minutes=late_threshold_mins)
-        status = 'Late' if now > late_cutoff else 'Present'
+        current_status = 'Late' if now > late_cutoff else 'Present'
         time_str = now.strftime('%H:%M')
-        
-        if len(detected_faces) == 0:
-            # No face detected in frame
-            annotated_b64 = face_rec.cv2_to_base64(img)
+
+        if len(detections) == 0:
             return {
                 "face_detected": False,
                 "faces_count": 0,
+                "recognized_count": 0,
+                "unknown_count": 0,
+                "newly_marked": [],
+                "last_saved_attendance": _last_saved_cache,
                 "recognitions": [],
                 "recognition": None,
-                "annotated_frame": annotated_b64
+                "annotated_frame": face_rec.cv2_to_base64(img),
             }
-            
-        # 1. Independent recognition prediction for EVERY detected face
-        face_candidates = []
-        for bbox in detected_faces:
-            x, y, w, h = bbox
-            face_crop = face_rec.preprocess_face(gray, bbox)
-            
-            # Predict canonical and mirrored face
-            sid1, dist1, conf1 = recognizer.predict(face_crop, threshold=threshold_setting)
-            face_crop_flip = cv2.flip(face_crop, 1)
-            sid2, dist2, conf2 = recognizer.predict(face_crop_flip, threshold=threshold_setting)
-            
-            if conf2 > conf1:
-                student_id, distance, confidence = sid2, dist2, conf2
-            else:
-                student_id, distance, confidence = sid1, dist1, conf1
-                
-            face_candidates.append({
-                "bbox": (int(x), int(y), int(w), int(h)),
-                "student_id": student_id,
-                "distance": distance,
-                "confidence": confidence
-            })
-            
-        # 2. Enforce 1-to-1 matching constraint:
-        # The same student cannot be two physically distinct faces in the same video frame.
-        # Assign student identity to the face with the highest confidence.
-        assigned_students = set()
-        sorted_indices = sorted(range(len(face_candidates)), key=lambda i: face_candidates[i]["confidence"], reverse=True)
-        final_assignments = {}
-        
-        for idx in sorted_indices:
-            cand = face_candidates[idx]
-            sid = cand["student_id"]
-            conf = cand["confidence"]
-            
-            if sid and conf >= threshold_setting and sid not in assigned_students:
-                assigned_students.add(sid)
-                final_assignments[idx] = (sid, conf)
-            else:
-                final_assignments[idx] = (None, conf)
-                
-        # 3. Build independent face recognition objects and annotate frame
-        conn = database.get_db_connection()
+
+        # 1. Independently compute similarity scores for EVERY detected face
+        with _model_lock:
+            active_rec = recognizer
+
+        score_matrices = []
+        if USE_SFACE:
+            eff_thresh = active_rec.effective_threshold(threshold_setting)
+            for det in detections:
+                emb = active_rec.extract_embedding(
+                    img, face_row=det["row"], bbox=det["bbox"], allow_unaligned=False
+                )
+                scores = active_rec.score_all_students(emb) if emb is not None else {}
+                score_matrices.append(scores)
+            assignments = face_rec.assign_identities(
+                score_matrices,
+                threshold=eff_thresh,
+                margin_threshold=0.06,
+                high_conf_bypass=0.72,
+            )
+        else:
+            # Legacy Eigenface fallback
+            gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+            assignments = []
+            for det in detections:
+                crop = face_rec.preprocess_face(gray, det["bbox"])
+                sid1, _, c1 = active_rec.predict(crop, threshold=threshold_setting)
+                sid2, _, c2 = active_rec.predict(cv2.flip(crop, 1), threshold=threshold_setting)
+                if c2 > c1:
+                    assignments.append((sid2, c2))
+                else:
+                    assignments.append((sid1, c1))
+            # Enforce unique 1-to-1 in fallback mode
+            used = set()
+            dedup = []
+            for idx in sorted(range(len(assignments)), key=lambda i: assignments[i][1], reverse=True):
+                sid, sc = assignments[idx]
+                if sid and sid not in used:
+                    used.add(sid)
+                    dedup.append((idx, sid, sc))
+                else:
+                    dedup.append((idx, None, sc))
+            dedup.sort(key=lambda t: t[0])
+            assignments = [(sid, sc) for _, sid, sc in dedup]
+
+        # 2. Update temporal stabilization BEFORE drawing so banners show real status
+        matched_sids = [sid for sid, _ in assignments if sid is not None]
+        ready_to_mark = set(temporal_tracker.update(matched_sids, today_str))
+
+        student_map = _get_student_info_map()
+        newly_marked = []
         recognitions = []
-        conf_by_sid = {}
-        
-        for idx, cand in enumerate(face_candidates):
-            x, y, w, h = cand["bbox"]
-            matched_sid, conf = final_assignments[idx]
-            
+
+        # BGR Colors (OpenCV uses Blue-Green-Red!)
+        COLOR_GREEN = (80, 175, 76)     # Recognized & marked
+        COLOR_AMBER = (11, 158, 245)    # Confirming across frames
+        COLOR_RED = (54, 67, 244)       # Unknown / not recognized
+
+        for det, (matched_sid, score) in zip(detections, assignments):
+            x, y, w, h = det["bbox"]
+            pct = round(max(0.0, min(100.0, score * 100.0)), 1)
+
             if matched_sid:
-                row = conn.execute('SELECT name, course_section FROM students WHERE student_id = ?', (matched_sid,)).fetchone()
-                name = row['name'] if row else matched_sid
-                course_section = row['course_section'] if row else ""
-                conf_by_sid[matched_sid] = conf
-                
+                s_info = student_map.get(matched_sid, {'name': matched_sid, 'course_section': ''})
+                name = s_info['name']
+                course_section = s_info['course_section']
+
+                attendance_marked = False
+                already_marked = False
+                saved_time = time_str
+                saved_status = current_status
+
+                existing_mark = temporal_tracker.get_marked_info(matched_sid, today_str)
+                if matched_sid in ready_to_mark:
+                    was_saved, record = database.mark_attendance_if_new(
+                        matched_sid, current_status, time_str=time_str, confidence=pct, date_str=today_str
+                    )
+                    if record:
+                        saved_time = record['time']
+                        saved_status = record['status']
+                        temporal_tracker.record_marked(matched_sid, today_str, saved_time, saved_status)
+                        if was_saved:
+                            attendance_marked = True
+                            newly_marked.append(record)
+                            _last_saved_cache = record
+                            print(
+                                f"[Attendance] SAVED {matched_sid} ({name}) "
+                                f"{saved_status} at {saved_time} (Conf: {pct}%)"
+                            )
+                        else:
+                            already_marked = True
+                elif existing_mark is not None:
+                    already_marked = True
+                    saved_time = existing_mark['time']
+                    saved_status = existing_mark['status']
+
+                confirm_count = min(
+                    temporal_tracker.required_consecutive,
+                    temporal_tracker.get_streak(matched_sid),
+                )
+
                 rec_info = {
-                    "box": [x, y, w, h],
-                    "face_box": [x, y, w, h],
+                    "box": [int(x), int(y), int(w), int(h)],
+                    "face_box": [int(x), int(y), int(w), int(h)],
                     "student_id": matched_sid,
                     "student_name": name,
                     "name": name,
                     "course_section": course_section,
-                    "confidence": f"{round(conf * 100, 1)}%",
-                    "confidence_value": round(float(conf), 3),
+                    "confidence": f"{pct}%",
+                    "confidence_value": round(float(score), 3),
                     "recognized": True,
-                    "status": status,
-                    "time": time_str
+                    "attendance_marked": attendance_marked,
+                    "already_marked": already_marked,
+                    "saved_time": saved_time if (attendance_marked or already_marked) else None,
+                    "saved_status": saved_status if (attendance_marked or already_marked) else None,
+                    "confirm_count": confirm_count,
+                    "confirm_required": temporal_tracker.required_consecutive,
+                    "status": saved_status if (attendance_marked or already_marked) else "Confirming",
+                    "time": saved_time if (attendance_marked or already_marked) else time_str,
                 }
                 recognitions.append(rec_info)
-                
-                # Draw green bounding box & 2-line label banner
-                cv2.rectangle(img, (x, y), (x+w, y+h), (76, 175, 80), 2)
-                banner_h = 36
-                banner_y = max(0, y - banner_h)
-                cv2.rectangle(img, (x, banner_y), (x+w, y), (76, 175, 80), -1)
-                cv2.putText(img, f"Name: {name}", (x + 4, banner_y + 14),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.42, (255, 255, 255), 1, cv2.LINE_AA)
-                cv2.putText(img, f"Status: Recognized ({round(conf * 100, 1)}%)", (x + 4, banner_y + 30),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.38, (255, 255, 255), 1, cv2.LINE_AA)
+
+                if attendance_marked or already_marked:
+                    _draw_face_banner(
+                        img, x, y, w, h,
+                        f"{name} ({matched_sid})",
+                        f"{saved_status} {saved_time} · {pct}%",
+                        COLOR_GREEN,
+                    )
+                else:
+                    _draw_face_banner(
+                        img, x, y, w, h,
+                        f"{name} ({pct}%)",
+                        f"Verifying ({confirm_count}/{temporal_tracker.required_consecutive})...",
+                        COLOR_AMBER,
+                    )
             else:
-                # Unknown / rejected face
                 rec_info = {
-                    "box": [x, y, w, h],
-                    "face_box": [x, y, w, h],
+                    "box": [int(x), int(y), int(w), int(h)],
+                    "face_box": [int(x), int(y), int(w), int(h)],
                     "student_id": None,
                     "student_name": "Unknown",
                     "name": "Unknown",
                     "course_section": "",
-                    "confidence": f"{round(conf * 100, 1)}%",
-                    "confidence_value": round(float(conf), 3),
+                    "confidence": f"{pct}%",
+                    "confidence_value": round(float(score), 3),
                     "recognized": False,
+                    "attendance_marked": False,
+                    "already_marked": False,
+                    "saved_time": None,
+                    "saved_status": None,
+                    "confirm_count": 0,
+                    "confirm_required": temporal_tracker.required_consecutive,
                     "status": "Not recognized",
-                    "time": ""
+                    "time": "",
                 }
                 recognitions.append(rec_info)
-                
-                # Draw red bounding box & 2-line label banner
-                cv2.rectangle(img, (x, y), (x+w, y+h), (244, 67, 54), 2)
-                banner_h = 36
-                banner_y = max(0, y - banner_h)
-                cv2.rectangle(img, (x, banner_y), (x+w, y), (244, 67, 54), -1)
-                cv2.putText(img, "Name: Unknown", (x + 4, banner_y + 14),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.42, (255, 255, 255), 1, cv2.LINE_AA)
-                cv2.putText(img, "Status: Not recognized", (x + 4, banner_y + 30),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.38, (255, 255, 255), 1, cv2.LINE_AA)
-                
-        conn.close()
-        
-        # 4. Temporal Stabilization & Attendance Logging:
-        # Only mark attendance when a student is recognized consistently across consecutive frames
-        recognized_sids = [r["student_id"] for r in recognitions if r["recognized"] and r["student_id"]]
-        ready_to_mark = temporal_tracker.update(recognized_sids, today_str)
-        
-        for sid in ready_to_mark:
-            c_val = conf_by_sid.get(sid, 0.90)
-            database.mark_attendance(sid, status, time_str, c_val * 100)
-            print(f"[Attendance] Successfully recorded attendance for {sid} (Confidence: {round(c_val*100, 1)}%)")
-            
+                _draw_face_banner(
+                    img, x, y, w, h,
+                    "Unknown",
+                    f"Not recognized ({pct}%)",
+                    COLOR_RED,
+                )
+
+        recognized_count = sum(1 for r in recognitions if r["recognized"])
+        unknown_count = len(recognitions) - recognized_count
         annotated_b64 = face_rec.cv2_to_base64(img)
+
         return {
             "face_detected": len(recognitions) > 0,
             "faces_count": len(recognitions),
+            "recognized_count": recognized_count,
+            "unknown_count": unknown_count,
+            "newly_marked": newly_marked,
+            "last_saved_attendance": _last_saved_cache,
             "recognitions": recognitions,
             "recognition": next((r for r in recognitions if r["recognized"]), (recognitions[0] if recognitions else None)),
-            "annotated_frame": annotated_b64
+            "annotated_frame": annotated_b64,
         }
     except Exception as e:
-        print(f"Error processing frame: {e}")
-        return {"face_detected": False, "faces_count": 0, "recognitions": [], "recognition": None, "annotated_frame": frame_b64}
+        print(f"[main] Error processing frame: {e}")
+        return {
+            "face_detected": False,
+            "faces_count": 0,
+            "recognized_count": 0,
+            "unknown_count": 0,
+            "newly_marked": [],
+            "last_saved_attendance": _last_saved_cache,
+            "recognitions": [],
+            "recognition": None,
+            "annotated_frame": frame_b64,
+        }
+
 
 # Global hardware camera handle
 hardware_cap = None
 
+
 def get_hardware_capture():
     global hardware_cap
-    import cv2
     if hardware_cap is None or not hardware_cap.isOpened():
         settings = database.get_settings()
         src_str = settings.get('camera_source', '0')
@@ -459,48 +782,46 @@ def get_hardware_capture():
             src_idx = int(src_str)
         except ValueError:
             src_idx = src_str
-            
-        # DirectShow on Windows avoids camera driver hangs and dropped frames
+
         if isinstance(src_idx, int) and os.name == 'nt' and hasattr(cv2, 'CAP_DSHOW'):
             hardware_cap = cv2.VideoCapture(src_idx, cv2.CAP_DSHOW)
         else:
             hardware_cap = cv2.VideoCapture(src_idx)
-            
+
         if hardware_cap is not None and hardware_cap.isOpened():
             hardware_cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
             hardware_cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
             hardware_cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
     return hardware_cap
 
+
 def read_hardware_frame():
     cap = get_hardware_capture()
     if cap is None or not cap.isOpened():
         return None
-    # Retry up to 3 times to gracefully absorb transient dropped frames
     for _ in range(3):
         ret, frame = cap.read()
         if ret and frame is not None:
             return frame
     return None
 
+
 @app.get("/api/camera/raw_frame")
 def capture_raw_frame():
-    """Raw camera frame for registration preview without bounding boxes or attendance side-effects"""
+    """Raw camera frame for registration preview without bounding boxes or attendance side-effects."""
     frame = read_hardware_frame()
     if frame is None:
         raise HTTPException(status_code=500, detail="Failed to capture frame from hardware camera.")
-    b64_frame = face_rec.cv2_to_base64(frame)
-    return {"frame": b64_frame}
+    return {"frame": face_rec.cv2_to_base64(frame, quality=92)}
+
 
 @app.get("/api/camera/native_frame")
 def capture_native_frame():
     frame = read_hardware_frame()
     if frame is None:
         raise HTTPException(status_code=500, detail="Failed to capture frame from hardware camera.")
-        
-    b64_frame = face_rec.cv2_to_base64(frame)
-    # Process frame through standard detection & recognition pipeline
-    return process_frame({"frame": b64_frame})
+    return process_frame({"frame": face_rec.cv2_to_base64(frame, quality=90)})
+
 
 @app.post("/api/camera/release")
 def release_hardware_camera():
@@ -513,16 +834,18 @@ def release_hardware_camera():
         hardware_cap = None
     return {"message": "Hardware camera released."}
 
+
 @app.get("/api/settings")
 def get_settings():
     settings = database.get_settings()
     return {
-        "threshold": float(settings.get("threshold", 0.50)),
+        "threshold": float(settings.get("threshold", 0.55)),
         "late_threshold": int(settings.get("late_threshold", 15)),
         "camera_source": settings.get("camera_source", "0"),
         "email_alerts": settings.get("email_alerts", "1") == "1",
-        "database_path": settings.get("database_path", "./attendance.db")
+        "database_path": settings.get("database_path", database.DB_FILE),
     }
+
 
 @app.post("/api/settings")
 def save_settings(req: SettingsUpdateRequest):
@@ -531,10 +854,11 @@ def save_settings(req: SettingsUpdateRequest):
         "late_threshold": str(req.late_threshold),
         "camera_source": req.camera_source,
         "email_alerts": "1" if req.email_alerts else "0",
-        "database_path": req.database_path
+        "database_path": req.database_path,
     }
     database.update_settings(settings_dict)
     return {"message": "Settings updated successfully."}
+
 
 @app.get("/api/reports")
 def get_reports(date: str, course: str = "All"):
@@ -543,12 +867,25 @@ def get_reports(date: str, course: str = "All"):
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
+
 @app.post("/api/retrain")
 def retrain_model():
     success = load_and_train_recognizer(force=True)
     if not success:
-        raise HTTPException(status_code=400, detail="Training failed. Make sure you have registered students with photos.")
+        raise HTTPException(
+            status_code=400,
+            detail="Training failed. Make sure you have registered students with valid face photos.",
+        )
+    if USE_SFACE:
+        return {
+            "message": (
+                f"SFace model retrained successfully on {recognizer.total_samples} face embeddings "
+                f"across {len(recognizer.enrolled_students)} student(s)."
+            ),
+            "enrolled_students": recognizer.enrolled_students,
+        }
     return {"message": "Model retrained successfully."}
+
 
 # Mount frontend files as static resources
 frontend_path = os.path.join(BASE_DIR, 'frontend')

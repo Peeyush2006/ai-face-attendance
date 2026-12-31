@@ -11,7 +11,7 @@
     <!-- FontAwesome for Premium Icons -->
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
     <!-- Custom Stylesheet -->
-    <link rel="stylesheet" href="styles.css">
+    <link rel="stylesheet" href="styles.css?v=3">
 </head>
 <body>
     <div class="app-container">
@@ -246,7 +246,7 @@
                                     <span class="traffic-dot red"></span>
                                     <span class="traffic-dot yellow"></span>
                                     <span class="traffic-dot green"></span>
-                                    <span class="title-text">Take Attendance — <span id="camera-section-name">CSE Section A</span></span>
+                                    <span class="title-text">Take Attendance — <span id="camera-section-name">IGNTU BCA</span></span>
                                 </div>
                                 <div class="live-indicator-badge">
                                     <span class="pulse-dot"></span> LIVE
@@ -276,22 +276,46 @@
                             <div class="alert-check"><i class="fa-solid fa-circle-check"></i></div>
                             <div class="alert-details">
                                 <h4 id="success-student-info">Student Recognized</h4>
-                                <p>Marked present at <span id="success-time">—</span> · Confidence <span id="success-conf">—</span></p>
+                                <p id="success-student-meta">Marked present at <span id="success-time">—</span> · Confidence <span id="success-conf">—</span></p>
                             </div>
                         </div>
                     </div>
 
                     <!-- Right log column -->
                     <div class="live-log-column">
+                        <!-- Last Saved Attendance Card -->
+                        <div class="last-saved-card" id="last-saved-card">
+                            <div class="card-header">
+                                <h3><i class="fa-solid fa-clock-rotate-left"></i> Last Saved Attendance</h3>
+                                <span class="last-saved-date-badge" id="last-saved-date-badge">—</span>
+                            </div>
+                            <div id="last-saved-content">
+                                <div class="last-saved-body">
+                                    <div class="last-saved-identity">
+                                        <div class="student-initials" id="last-saved-initials">--</div>
+                                        <div class="last-saved-meta">
+                                            <h4 id="last-saved-name">No saved attendance yet</h4>
+                                            <p id="last-saved-id">Waiting for first verified scan</p>
+                                        </div>
+                                    </div>
+                                    <div class="last-saved-right">
+                                        <span class="status-badge absent" id="last-saved-status">—</span>
+                                        <span class="last-saved-time" id="last-saved-time">—</span>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+
                         <div class="card today-log-card">
                             <div class="card-header">
                                 <h3>Today's log</h3>
+                                <span class="date-chip" id="today-log-date"></span>
                             </div>
                             <div class="log-list" id="today-log-list">
                                 <!-- Populated dynamically by database records -->
                             </div>
                             <div class="card-footer" id="log-summary-text">
-                                Recognizing 1 face · 3/30 marked
+                                Waiting for camera · 0/0 marked today
                             </div>
                         </div>
                     </div>
@@ -362,16 +386,26 @@
                     <div class="card-header">
                         <h3>Settings & Configuration</h3>
                     </div>
+                    <div class="model-status-box" id="model-status-box">
+                        <div>
+                            <i class="fa-solid fa-microchip" style="color: var(--color-purple); margin-right: 6px;"></i>
+                            Engine: <strong id="model-engine-name">Loading...</strong> ·
+                            Enrolled: <strong id="model-enrolled-count">0</strong> students (<span id="model-emb-count">0</span> encodings)
+                        </div>
+                        <button type="button" class="btn btn-secondary btn-sm" id="btn-retrain-model" onclick="retrainModel()">
+                            <i class="fa-solid fa-rotate"></i> Retrain Model
+                        </button>
+                    </div>
                     <form id="settings-form" onsubmit="event.preventDefault(); saveSettings();">
                         <!-- Confidence slider -->
                         <div class="setting-item">
                             <div class="setting-info">
-                                <label for="setting-threshold">Recognition confidence threshold</label>
-                                <span class="setting-desc">Min match score (0.0 = strict, 1.0 = loose)</span>
+                                <label for="setting-threshold">Recognition similarity threshold</label>
+                                <span class="setting-desc">Min SFace cosine similarity (lower = looser, higher = stricter · recommended: 0.50–0.60)</span>
                             </div>
                             <div class="setting-control-slider">
-                                <input type="range" id="setting-threshold" min="0.10" max="0.90" step="0.05" value="0.50" oninput="document.getElementById('threshold-display').innerText = parseFloat(this.value).toFixed(2)">
-                                <span class="slider-display" id="threshold-display">0.50</span>
+                                <input type="range" id="setting-threshold" min="0.35" max="0.90" step="0.05" value="0.55" oninput="document.getElementById('threshold-display').innerText = parseFloat(this.value).toFixed(2)">
+                                <span class="slider-display" id="threshold-display">0.55</span>
                             </div>
                         </div>
 
@@ -443,6 +477,6 @@
     </div>
 
     <!-- Frontend Script -->
-    <script src="app.js?v=2"></script>
+    <script src="app.js?v=3"></script>
 </body>
 </html>

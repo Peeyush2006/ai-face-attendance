@@ -66,7 +66,7 @@ def init_db():
     
     # Seed default settings
     default_settings = {
-        'threshold': '0.60',
+        'threshold': '0.55',
         'late_threshold': '15',
         'camera_source': '0',
         'email_alerts': '1',
@@ -325,24 +325,179 @@ def get_all_student_photos():
     conn.close()
     return photos
 
+def mark_attendance_if_new(student_id, status, time_str=None, confidence=None, date_str=None):
+    """
+    Inserts attendance for a student on the given day (default: today IST) ONLY if
+    they have not already been marked 'Present' or 'Late'.
+    Never overwrites an earlier valid Present/Late timestamp.
+
+    Returns: (was_saved: bool, record: dict | None)
+    """
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    target_date = date_str or get_ist_today().isoformat()
+    if status in ['Present', 'Late'] and time_str is None:
+        time_str = get_ist_now().strftime('%H:%M')
+
+    try:
+        cursor.execute('''
+        SELECT a.id, a.student_id, s.name, s.course_section, a.date, a.time, a.confidence, a.status
+        FROM attendance a
+        LEFT JOIN students s ON s.student_id = a.student_id
+        WHERE a.student_id = ? AND a.date = ?
+        ''', (student_id, target_date))
+        existing = cursor.fetchone()
+
+        if existing and existing['status'] in ('Present', 'Late'):
+            record = {
+                'student_id': existing['student_id'],
+                'name': existing['name'] or existing['student_id'],
+                'course_section': existing['course_section'] or '',
+                'date': existing['date'],
+                'time': existing['time'] or '—',
+                'confidence': f"{round(existing['confidence'], 1)}%" if existing['confidence'] is not None else '—',
+                'confidence_value': float(existing['confidence']) if existing['confidence'] is not None else None,
+                'status': existing['status'],
+                'is_today': (existing['date'] == get_ist_today().isoformat()),
+            }
+            conn.close()
+            return False, record
+
+        if existing:
+            cursor.execute('''
+            UPDATE attendance
+            SET time = ?, confidence = ?, status = ?
+            WHERE student_id = ? AND date = ?
+            ''', (time_str, confidence, status, student_id, target_date))
+        else:
+            cursor.execute('''
+            INSERT INTO attendance (student_id, date, time, confidence, status)
+            VALUES (?, ?, ?, ?, ?)
+            ''', (student_id, target_date, time_str, confidence, status))
+        conn.commit()
+
+        cursor.execute('SELECT name, course_section FROM students WHERE student_id = ?', (student_id,))
+        s_row = cursor.fetchone()
+        record = {
+            'student_id': student_id,
+            'name': (s_row['name'] if s_row else student_id),
+            'course_section': (s_row['course_section'] if s_row and s_row['course_section'] else ''),
+            'date': target_date,
+            'time': time_str or '—',
+            'confidence': f"{round(confidence, 1)}%" if confidence is not None else '—',
+            'confidence_value': float(confidence) if confidence is not None else None,
+            'status': status,
+            'is_today': (target_date == get_ist_today().isoformat()),
+        }
+        conn.close()
+        return True, record
+    except Exception as e:
+        print(f"[database] mark_attendance_if_new error: {e}")
+        conn.close()
+        return False, None
+
+
 def mark_attendance(student_id, status, time_str=None, confidence=None):
+    """Marks attendance safely without overwriting an existing Present/Late entry for today."""
+    if status == 'Absent':
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        today_str = get_ist_today().isoformat()
+        try:
+            cursor.execute('''
+            INSERT OR REPLACE INTO attendance (student_id, date, time, confidence, status)
+            VALUES (?, ?, ?, ?, ?)
+            ''', (student_id, today_str, time_str, confidence, status))
+            conn.commit()
+            success = True
+        except Exception:
+            success = False
+        conn.close()
+        return success
+
+    _, record = mark_attendance_if_new(student_id, status, time_str=time_str, confidence=confidence)
+    return record is not None
+
+
+def get_today_marked_map(date_str=None):
+    """Returns {student_id: {'time': ..., 'status': ..., 'confidence': ...}} for Present/Late rows on date_str."""
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    target_date = date_str or get_ist_today().isoformat()
+    cursor.execute('''
+    SELECT student_id, time, status, confidence
+    FROM attendance
+    WHERE date = ? AND status IN ('Present', 'Late')
+    ''', (target_date,))
+    rows = cursor.fetchall()
+    conn.close()
+    return {
+        r['student_id']: {
+            'time': r['time'] or '—',
+            'status': r['status'],
+            'confidence': f"{round(r['confidence'], 1)}%" if r['confidence'] is not None else '—',
+        }
+        for r in rows
+    }
+
+
+def get_last_saved_attendance():
+    """
+    Returns the most recently saved Present/Late attendance record from SQLite,
+    strictly ordered by date DESC, time DESC, id DESC.
+    """
     conn = get_db_connection()
     cursor = conn.cursor()
     today_str = get_ist_today().isoformat()
-    if status in ['Present', 'Late'] and time_str is None:
-        time_str = get_ist_now().strftime('%H:%M')
-        
-    try:
-        cursor.execute('''
-        INSERT OR REPLACE INTO attendance (student_id, date, time, confidence, status)
-        VALUES (?, ?, ?, ?, ?)
-        ''', (student_id, today_str, time_str, confidence, status))
-        conn.commit()
-        success = True
-    except Exception:
-        success = False
+    cursor.execute('''
+    SELECT a.id, a.student_id, s.name, s.course_section, a.date, a.time, a.confidence, a.status
+    FROM attendance a
+    LEFT JOIN students s ON s.student_id = a.student_id
+    WHERE a.status IN ('Present', 'Late')
+    ORDER BY a.date DESC, a.time DESC, a.id DESC
+    LIMIT 1
+    ''')
+    r = cursor.fetchone()
     conn.close()
-    return success
+    if not r:
+        return None
+    return {
+        'id': r['id'],
+        'student_id': r['student_id'],
+        'name': r['name'] or r['student_id'],
+        'course_section': r['course_section'] or '',
+        'date': r['date'],
+        'time': r['time'] or '—',
+        'confidence': f"{round(r['confidence'], 1)}%" if r['confidence'] is not None else '—',
+        'confidence_value': float(r['confidence']) if r['confidence'] is not None else None,
+        'status': r['status'],
+        'is_today': (r['date'] == today_str),
+    }
+
+
+def get_enrolled_students():
+    """Returns all students with their saved face photo counts."""
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute('''
+    SELECT s.student_id, s.name, s.course_section, COUNT(p.id) as photo_count
+    FROM students s
+    LEFT JOIN student_photos p ON s.student_id = p.student_id
+    GROUP BY s.student_id
+    ORDER BY photo_count DESC, s.name ASC
+    ''')
+    rows = cursor.fetchall()
+    conn.close()
+    return [
+        {
+            'student_id': r['student_id'],
+            'name': r['name'],
+            'course_section': r['course_section'] or '',
+            'photo_count': int(r['photo_count']),
+        }
+        for r in rows
+    ]
+
 
 def get_today_attendance():
     conn = get_db_connection()
@@ -376,8 +531,9 @@ def get_today_attendance():
             'student_id': r['student_id'],
             'name': r['name'],
             'course_section': r['course_section'],
+            'date': today_str,
             'time': r['time'] if r['time'] else '—',
-            'confidence': f"{round(r['confidence'], 1)}%" if r['confidence'] else '—',
+            'confidence': f"{round(r['confidence'], 1)}%" if r['confidence'] is not None else '—',
             'status': status
         })
     return logs
@@ -411,7 +567,7 @@ def get_dashboard_stats():
     FROM attendance
     ''')
     avg_row = cursor.fetchone()
-    avg_attendance = int(round(avg_row['rate'])) if avg_row and avg_row['rate'] is not None else 83
+    avg_attendance = int(round(avg_row['rate'])) if avg_row and avg_row['rate'] is not None else 0
     
     # 4. Low attendance alerts (below 75%)
     # Group by student, get their rate
@@ -472,7 +628,7 @@ def get_report_data(date_str, course_filter):
     report = []
     for r in rows:
         roll = r['student_id'].split('/')[-1] if '/' in r['student_id'] else r['student_id']
-        total_pct = int(round(r['total_pct'])) if r['total_pct'] is not None else 83
+        total_pct = int(round(r['total_pct'])) if r['total_pct'] is not None else 0
         
         status = r['status'] if r['status'] is not None else 'Absent'
         report.append({
@@ -480,7 +636,7 @@ def get_report_data(date_str, course_filter):
             'student_id': r['student_id'],
             'name': r['name'],
             'time': r['time'] if r['time'] else '—',
-            'confidence': f"{int(round(r['confidence']))}%" if r['confidence'] else '—',
+            'confidence': f"{int(round(r['confidence']))}%" if r['confidence'] is not None else '—',
             'total_pct': f"{total_pct}%",
             'status': status
         })
