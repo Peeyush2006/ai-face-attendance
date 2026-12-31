@@ -1,6 +1,6 @@
 # AI Attendance System
 
-#### Video Demo: https://youtu.be/G3cJmIWHx50
+
 
 #### Description
 
