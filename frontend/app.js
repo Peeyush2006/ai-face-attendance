@@ -124,9 +124,9 @@ function updateHeaderClock() {
     if (dateEl) {
         dateEl.innerText = now.toLocaleDateString("en-IN", {
             timeZone: "Asia/Kolkata",
+            weekday: "short",
             day: "numeric",
             month: "short",
-            year: "numeric",
         });
     }
     if (clockEl) {
@@ -134,8 +134,9 @@ function updateHeaderClock() {
             timeZone: "Asia/Kolkata",
             hour: "2-digit",
             minute: "2-digit",
+            second: "2-digit",
             hour12: true,
-        });
+        }).toUpperCase();
     }
 }
 
@@ -430,8 +431,11 @@ function switchTab(tabId) {
 function setLiveBadgeState(isLive, labelText) {
     const badge = document.getElementById("live-status-badge");
     const label = document.getElementById("live-status-label");
-    if (badge) badge.classList.toggle("active", Boolean(isLive));
-    if (label) label.innerText = labelText || (isLive ? "LIVE" : "OFFLINE");
+    if (badge) {
+        badge.classList.toggle("active", Boolean(isLive));
+        badge.setAttribute("aria-hidden", isLive ? "false" : "true");
+    }
+    if (label) label.innerText = isLive ? (labelText || "LIVE") : "";
 }
 
 function updateCameraButtons() {
@@ -507,7 +511,7 @@ function stopAllCameras() {
     const captureBtn = document.getElementById("btn-capture");
     if (captureBtn) captureBtn.disabled = true;
 
-    setLiveBadgeState(false, "OFFLINE");
+    setLiveBadgeState(false, "");
     liveStatusText = "Waiting for camera";
     const pill = document.getElementById("live-face-count-pill");
     if (pill) pill.innerText = "0 faces detected";
@@ -529,6 +533,7 @@ async function loadDashboardStats() {
         const absent = Number(data.absent_today || 0);
         const avg = Number(data.avg_attendance || 0);
         const todayPct = total > 0 ? Math.round((present / total) * 100) : 0;
+        const absentPct = total > 0 ? Math.max(0, 100 - todayPct) : 0;
 
         animateCount(document.getElementById("stat-total-students"), total);
         animateCount(document.getElementById("stat-present-today"), present);
@@ -540,17 +545,52 @@ async function loadDashboardStats() {
         const dateChip = document.getElementById("dash-today-date-chip");
         if (dateChip) dateChip.innerText = getISTIsoDate();
 
-        // Update SVG radial ring gauge (r=50 -> circumference = 314.16)
-        const circumference = 2 * Math.PI * 50;
-        const offset = circumference * (1 - Math.max(0, Math.min(100, todayPct)) / 100);
-        const ringEl = document.getElementById("dash-ring-fill");
+        // Animated dual-ring SVG Donut Chart (outer r=54 -> C=339.29, inner r=41 -> C=257.61)
+        const outerC = 2 * Math.PI * 54;
+        const innerC = 2 * Math.PI * 41;
+        const presentLen = outerC * (Math.max(0, Math.min(100, todayPct)) / 100);
+        const absentLen = outerC * (Math.max(0, Math.min(100, absentPct)) / 100);
+        const avgOffset = innerC * (1 - Math.max(0, Math.min(100, avg)) / 100);
+
+        const ringPresent = document.getElementById("dash-ring-fill");
+        const ringAbsent = document.getElementById("dash-ring-absent");
+        const ringAvg = document.getElementById("dash-ring-avg");
         const ringPctEl = document.getElementById("dash-ring-pct");
-        if (ringEl) {
-            ringEl.style.strokeDasharray = `${circumference}`;
-            ringEl.style.strokeDashoffset = `${offset}`;
-            ringEl.style.stroke = todayPct >= 75 ? "var(--green)" : (todayPct >= 40 ? "var(--amber)" : (todayPct > 0 ? "var(--rose)" : "var(--accent)"));
+        const ringAvgLabel = document.getElementById("dash-ring-avg-label");
+
+        if (ringPresent && ringAbsent) {
+            ringPresent.style.strokeDasharray = `${outerC}`;
+            ringAbsent.style.strokeDasharray = `${outerC}`;
+            // Reset briefly to replay smooth radial sweep animation on tab/dept switches
+            ringPresent.style.transition = "none";
+            ringAbsent.style.transition = "none";
+            ringPresent.style.strokeDashoffset = `${outerC}`;
+            ringAbsent.style.strokeDashoffset = `${outerC}`;
+            ringAbsent.style.transform = `rotate(${(todayPct / 100) * 360}deg)`;
+            ringAbsent.style.transformOrigin = "70px 70px";
+            if (ringAvg) {
+                ringAvg.style.strokeDasharray = `${innerC}`;
+                ringAvg.style.transition = "none";
+                ringAvg.style.strokeDashoffset = `${innerC}`;
+            }
+
+            // Trigger smooth animated sweep on next frame
+            requestAnimationFrame(() => {
+                requestAnimationFrame(() => {
+                    ringPresent.style.transition = "stroke-dashoffset 0.95s cubic-bezier(0.16, 1, 0.3, 1)";
+                    ringAbsent.style.transition = "stroke-dashoffset 0.95s cubic-bezier(0.16, 1, 0.3, 1) 0.08s";
+                    ringPresent.style.strokeDashoffset = `${outerC - presentLen}`;
+                    ringAbsent.style.strokeDashoffset = `${outerC - absentLen}`;
+                    if (ringAvg) {
+                        ringAvg.style.transition = "stroke-dashoffset 1.1s cubic-bezier(0.16, 1, 0.3, 1) 0.16s";
+                        ringAvg.style.strokeDashoffset = `${avgOffset}`;
+                    }
+                });
+            });
         }
+
         animateCount(ringPctEl, todayPct, "%");
+        if (ringAvgLabel) ringAvgLabel.innerText = `Avg ${avg}%`;
 
         const lp = document.getElementById("dash-legend-present");
         const la = document.getElementById("dash-legend-absent");
@@ -2067,7 +2107,7 @@ function initButtonRipples() {
 window.addEventListener("DOMContentLoaded", async () => {
     initButtonRipples();
     updateHeaderClock();
-    setInterval(updateHeaderClock, 15000);
+    setInterval(updateHeaderClock, 1000);
 
     const reportDateInput = document.getElementById("report-date-filter");
     if (reportDateInput) reportDateInput.value = getISTIsoDate();

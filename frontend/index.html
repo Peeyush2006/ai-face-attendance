@@ -14,7 +14,7 @@
     <!-- FontAwesome Icons -->
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
     <!-- Design System Stylesheet -->
-    <link rel="stylesheet" href="styles.css?v=16">
+    <link rel="stylesheet" href="styles.css?v=17">
 </head>
 <body>
     <div class="app-container">
@@ -176,14 +176,33 @@
                             <span class="badge badge-info" id="dash-today-date-chip">Today</span>
                         </div>
                         <div class="overview-ring-layout">
-                            <div class="ring-chart-wrap" aria-label="Attendance percentage gauge">
-                                <svg class="ring-chart" viewBox="0 0 120 120">
-                                    <circle class="ring-track" cx="60" cy="60" r="50"></circle>
-                                    <circle class="ring-fill" id="dash-ring-fill" cx="60" cy="60" r="50" stroke-dasharray="314.16" stroke-dashoffset="314.16"></circle>
+                            <div class="ring-chart-wrap" aria-label="Attendance percentage pie chart">
+                                <svg class="ring-chart" viewBox="0 0 140 140">
+                                    <defs>
+                                        <linearGradient id="ringGradPresent" x1="0%" y1="0%" x2="100%" y2="100%">
+                                            <stop offset="0%" stop-color="#34d399" />
+                                            <stop offset="55%" stop-color="#16a34a" />
+                                            <stop offset="100%" stop-color="#15803d" />
+                                        </linearGradient>
+                                        <linearGradient id="ringGradAbsent" x1="0%" y1="0%" x2="100%" y2="100%">
+                                            <stop offset="0%" stop-color="#fda4af" />
+                                            <stop offset="100%" stop-color="#f43f5e" />
+                                        </linearGradient>
+                                        <linearGradient id="ringGradAvg" x1="0%" y1="0%" x2="100%" y2="100%">
+                                            <stop offset="0%" stop-color="#fcd34d" />
+                                            <stop offset="100%" stop-color="#f59e0b" />
+                                        </linearGradient>
+                                    </defs>
+                                    <circle class="ring-track" cx="70" cy="70" r="54"></circle>
+                                    <circle class="ring-segment-absent" id="dash-ring-absent" cx="70" cy="70" r="54" stroke-dasharray="339.29" stroke-dashoffset="339.29"></circle>
+                                    <circle class="ring-fill" id="dash-ring-fill" cx="70" cy="70" r="54" stroke-dasharray="339.29" stroke-dashoffset="339.29"></circle>
+                                    <circle class="ring-inner-track" cx="70" cy="70" r="41"></circle>
+                                    <circle class="ring-inner-fill" id="dash-ring-avg" cx="70" cy="70" r="41" stroke-dasharray="257.61" stroke-dashoffset="257.61"></circle>
                                 </svg>
                                 <div class="ring-center">
                                     <span class="ring-pct" id="dash-ring-pct">0%</span>
                                     <span class="ring-caption">Present today</span>
+                                    <span class="ring-sub-caption" id="dash-ring-avg-label">Avg —</span>
                                 </div>
                             </div>
                             <div class="overview-legend">
@@ -353,7 +372,7 @@
                                 </div>
                                 <div class="camera-placeholder" id="reg-camera-placeholder">
                                     <div class="placeholder-icon-ring"><i class="fa-solid fa-camera"></i></div>
-                                    <h4>Webcam is offline</h4>
+                                    <h4>Camera ready</h4>
                                     <p>Start the camera to capture 5 angles, or upload clear portrait photos below.</p>
                                     <button type="button" class="btn btn-primary btn-sm" onclick="startRegistrationCamera()">
                                         <i class="fa-solid fa-video"></i> Activate Camera
@@ -402,8 +421,8 @@
                         <div class="card">
                             <div class="card-header border-none">
                                 <div class="live-title">
-                                    <span class="live-indicator-badge" id="live-status-badge">
-                                        <span class="pulse-dot"></span> <span id="live-status-label">OFFLINE</span>
+                                    <span class="live-indicator-badge" id="live-status-badge" aria-hidden="true">
+                                        <span class="pulse-dot"></span> <span id="live-status-label"></span>
                                     </span>
                                     <span class="title-text">Multi-Face Scanner — <span id="camera-section-name">All Departments</span></span>
                                 </div>
@@ -429,6 +448,7 @@
                                     </button>
                                 </div>
                                 <div class="scan-overlay" id="scan-overlay" style="display: none;">
+                                    <div class="scan-sweep-line" aria-hidden="true"></div>
                                     <div class="reticle-corner tl"></div>
                                     <div class="reticle-corner tr"></div>
                                     <div class="reticle-corner bl"></div>
@@ -986,6 +1006,6 @@
         </div>
     </div>
 
-    <script src="app.js?v=10"></script>
+    <script src="app.js?v=11"></script>
 </body>
 </html>
