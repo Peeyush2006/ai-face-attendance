@@ -318,6 +318,7 @@ class RegisterRequest(BaseModel):
     student_id: str
     name: str
     course_section: Optional[str] = ""
+    department: Optional[str] = "BCA"
     photos: List[str]  # 5 base64 encoded images
 
 
@@ -329,41 +330,100 @@ class SettingsUpdateRequest(BaseModel):
     database_path: str
 
 
+class CourseCreateRequest(BaseModel):
+    department: str
+    name: str
+    semester: Optional[str] = ""
+    section: Optional[str] = ""
+
+
+class ManualStudentRequest(BaseModel):
+    student_id: str
+    name: str
+    department: str
+    course_section: Optional[str] = ""
+
+
+class StudentUpdateRequest(BaseModel):
+    name: Optional[str] = None
+    department: Optional[str] = None
+    course_section: Optional[str] = None
+
+
 # =====================================================================
 # API Routes
 # =====================================================================
 
-@app.get("/api/dashboard/stats")
-def get_dashboard_stats():
+@app.get("/api/departments")
+def list_departments():
+    """Returns official IGNTU Amarkantak department catalog with student and course counts."""
     try:
-        return database.get_dashboard_stats()
+        return {"departments": database.get_departments()}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/courses")
+def list_courses(department: str = "All"):
+    """Returns manually added & default courses/semesters with live student counts."""
+    try:
+        return {"courses": database.get_courses(department=department)}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/courses")
+def create_course(req: CourseCreateRequest):
+    ok, result = database.add_course(
+        department=req.department,
+        name=req.name,
+        semester=req.semester or "",
+        section=req.section or "",
+    )
+    if not ok:
+        raise HTTPException(status_code=400, detail=result)
+    return {"course": result, "message": f"Added '{result['label']}' to {result['department']}."}
+
+
+@app.delete("/api/courses/{course_id}")
+def remove_course(course_id: int):
+    deleted = database.delete_course(course_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Course not found.")
+    return {"message": "Course removed."}
+
+
+@app.get("/api/dashboard/stats")
+def get_dashboard_stats(department: str = "All"):
+    try:
+        return database.get_dashboard_stats(department=department)
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.get("/api/attendance/today")
-def get_today_attendance():
+def get_today_attendance(department: str = "All"):
     try:
-        return database.get_today_attendance()
+        return database.get_today_attendance(department=department)
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.get("/api/attendance/last")
-def get_last_attendance():
+def get_last_attendance(department: str = "All"):
     """Returns the most recently saved Present/Late attendance record from SQLite."""
     try:
-        return {"last_saved": database.get_last_saved_attendance()}
+        return {"last_saved": database.get_last_saved_attendance(department=department)}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.get("/api/students")
-def list_students():
-    """Lists all students, saved face photo counts, and active recognition enrollment status."""
+def list_students(department: str = "All", course: str = "All"):
+    """Lists all students, saved face photo counts, department, course/semester, and active recognition status."""
     try:
         enrolled_set = set(recognizer.enrolled_students) if USE_SFACE else set(str(l) for l in (recognizer.labels or []))
-        students = database.get_enrolled_students()
+        students = database.get_enrolled_students(department=department, course=course)
         for s in students:
             s["model_enrolled"] = s["student_id"] in enrolled_set
             if USE_SFACE and s["student_id"] in recognizer.student_embeddings:
@@ -372,11 +432,49 @@ def list_students():
                 s["embedding_count"] = s["photo_count"] if s["model_enrolled"] else 0
         return {
             "students": students,
-            "enrolled_count": len(enrolled_set),
+            "enrolled_count": sum(1 for s in students if s["model_enrolled"]),
+            "total_enrolled_global": len(enrolled_set),
             "engine": "SFace" if USE_SFACE else "Eigenfaces",
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/students/manual")
+def create_manual_student(req: ManualStudentRequest):
+    """Adds a student manually into a department/course roster before face enrollment."""
+    ok, result = database.add_manual_student(
+        student_id=req.student_id,
+        name=req.name,
+        department=req.department,
+        course_section=req.course_section or "",
+    )
+    if not ok:
+        raise HTTPException(status_code=400, detail=result)
+    return {"student": result, "message": f"Added {result['name']} ({result['student_id']}) to {result['department']}."}
+
+
+@app.put("/api/students/{student_id}")
+def update_student(student_id: str, req: StudentUpdateRequest):
+    """Reassigns a student's name, department, or course/semester."""
+    ok, result = database.update_student_assignment(
+        student_id=student_id,
+        name=req.name,
+        department=req.department,
+        course_section=req.course_section,
+    )
+    if not ok:
+        raise HTTPException(status_code=404, detail=result)
+    return {"student": result, "message": f"Updated {result['name']}."}
+
+
+@app.delete("/api/students/{student_id}")
+def remove_student(student_id: str):
+    """Removes a student from the roster and clears their attendance/photo rows."""
+    deleted = database.delete_student(student_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Student not found.")
+    return {"message": f"Removed student {student_id}."}
 
 
 @app.get("/api/model/status")
@@ -506,7 +604,8 @@ def register_student(req: RegisterRequest):
 
     database.delete_student_photos(sid_clean)
 
-    success = database.add_student(sid_clean, name_clean, req.course_section)
+    dept_clean = (req.department or '').strip() or database.infer_department_from_course(req.course_section)
+    success = database.add_student(sid_clean, name_clean, req.course_section, department=dept_clean)
     if not success:
         raise HTTPException(status_code=500, detail="Failed to save student record to database.")
 
@@ -518,8 +617,9 @@ def register_student(req: RegisterRequest):
     # Retrain cleanly so the new student is immediately active for recognition
     load_and_train_recognizer(force=True)
     return {
-        "message": f"Student '{name_clean}' registered successfully with 5 verified SFace encodings.",
+        "message": f"Student '{name_clean}' ({dept_clean}) registered successfully with 5 verified SFace encodings.",
         "student_id": sid_clean,
+        "department": dept_clean,
         "engine": "SFace" if USE_SFACE else "Eigenfaces",
     }
 
@@ -861,9 +961,9 @@ def save_settings(req: SettingsUpdateRequest):
 
 
 @app.get("/api/reports")
-def get_reports(date: str, course: str = "All"):
+def get_reports(date: str, course: str = "All", department: str = "All"):
     try:
-        return database.get_report_data(date, course)
+        return database.get_report_data(date, course, department=department)
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 

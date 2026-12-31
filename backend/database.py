@@ -63,7 +63,19 @@ def init_db():
         value TEXT NOT NULL
     )
     ''')
-    
+
+    cursor.execute('''
+    CREATE TABLE IF NOT EXISTS courses (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        department TEXT NOT NULL,
+        name TEXT NOT NULL,
+        semester TEXT DEFAULT '',
+        section TEXT DEFAULT '',
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE(department, name, semester, section)
+    )
+    ''')
+
     # Seed default settings
     default_settings = {
         'threshold': '0.55',
@@ -72,18 +84,181 @@ def init_db():
         'email_alerts': '1',
         'database_path': DB_FILE
     }
-    
+
     for key, val in default_settings.items():
         cursor.execute('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)', (key, val))
-        
+
+    # Safe idempotent migration: add department column if missing on older DBs
+    cols = [row['name'] for row in cursor.execute('PRAGMA table_info(students)').fetchall()]
+    if 'department' not in cols:
+        cursor.execute("ALTER TABLE students ADD COLUMN department TEXT DEFAULT ''")
+
+    # Backfill department cleanly from course_section for any blank/null entries
+    cursor.execute("SELECT student_id, course_section, department FROM students")
+    for s_row in cursor.fetchall():
+        cur_dept = (s_row['department'] or '').strip()
+        if not cur_dept:
+            inferred = infer_department_from_course(s_row['course_section'])
+            cursor.execute("UPDATE students SET department = ? WHERE student_id = ?", (inferred, s_row['student_id']))
+
+    # Seed helpful starter courses/semesters if courses table is empty
+    cursor.execute('SELECT COUNT(*) FROM courses')
+    if cursor.fetchone()[0] == 0:
+        seed_default_courses(cursor)
+
     conn.commit()
-    
+
     # Seed mock data if students table is empty
     cursor.execute('SELECT COUNT(*) FROM students')
     if cursor.fetchone()[0] == 0:
         seed_mock_data(conn)
-        
+
     conn.close()
+
+
+# Official IGNTU Amarkantak Main Campus Departments (37 departments, sourced via Wikipedia citing igntu.ac.in)
+# Existing legacy codes BCA & CSE are retained first to preserve current attendance.db records.
+DEFAULT_DEPARTMENTS = [
+    # Active legacy codes in current database
+    {"code": "BCA", "name": "Computer Applications (BCA)", "faculty": "Computronics & IT"},
+    {"code": "CSE", "name": "Computer Science & Engg. (CSE)", "faculty": "Computronics & IT"},
+
+    # Faculty of Science & Earth Sciences
+    {"code": "Botany", "name": "Department of Botany", "faculty": "Science"},
+    {"code": "Biotechnology", "name": "Department of Biotechnology", "faculty": "Science"},
+    {"code": "Chemistry", "name": "Department of Chemistry", "faculty": "Science"},
+    {"code": "Env. Science", "name": "Department of Environmental Science", "faculty": "Science"},
+    {"code": "Geography", "name": "Department of Geography and Regional Development", "faculty": "Earth Sciences"},
+    {"code": "Geology", "name": "Department of Geology", "faculty": "Earth Sciences"},
+    {"code": "Mathematics", "name": "Department of Mathematics", "faculty": "Science"},
+    {"code": "Physics", "name": "Department of Physics", "faculty": "Science"},
+    {"code": "Statistics", "name": "Department of Statistics", "faculty": "Science"},
+    {"code": "Zoology", "name": "Department of Zoology", "faculty": "Science"},
+    {"code": "Home Science", "name": "Department of Home Science", "faculty": "Science"},
+
+    # Faculty of Computronics & Technology
+    {"code": "Computer Science", "name": "Department of Computer Science", "faculty": "Computronics & IT"},
+
+    # Faculty of Commerce & Management
+    {"code": "Business Management", "name": "Department of Business Management", "faculty": "Commerce & Management"},
+    {"code": "Commerce", "name": "Department of Commerce", "faculty": "Commerce & Management"},
+    {"code": "Tourism Management", "name": "Department of Tourism Management", "faculty": "Commerce & Management"},
+
+    # Faculty of Health & Pharmacy
+    {"code": "Pharmacy", "name": "Department of Pharmacy", "faculty": "Pharmacy & Health"},
+    {"code": "Nursing", "name": "Department of Nursing", "faculty": "Pharmacy & Health"},
+    {"code": "Yoga", "name": "Department of Yoga", "faculty": "Pharmacy & Health"},
+
+    # Faculty of Humanities & Languages
+    {"code": "English", "name": "Department of English and Foreign Languages", "faculty": "Humanities & Languages"},
+    {"code": "Hindi", "name": "Department of Hindi", "faculty": "Humanities & Languages"},
+    {"code": "Linguistics", "name": "Department of Linguistics and Contrastive Study of Tribal Languages", "faculty": "Humanities & Languages"},
+    {"code": "Sanskrit", "name": "Department of Sanskrit", "faculty": "Humanities & Languages"},
+    {"code": "Philosophy", "name": "Department of Philosophy", "faculty": "Humanities & Languages"},
+    {"code": "Music", "name": "Department of Music", "faculty": "Humanities & Languages"},
+
+    # Faculty of Social Sciences & Tribal Studies
+    {"code": "AIHC", "name": "Department of Ancient Indian History, Culture & Archaeology", "faculty": "Social Sciences"},
+    {"code": "Economics", "name": "Department of Economics", "faculty": "Social Sciences"},
+    {"code": "History", "name": "Department of History", "faculty": "Social Sciences"},
+    {"code": "Museology", "name": "Department of Museology", "faculty": "Social Sciences"},
+    {"code": "Political Science", "name": "Department of Political Science and Human Rights", "faculty": "Social Sciences"},
+    {"code": "Psychology", "name": "Department of Psychology", "faculty": "Social Sciences"},
+    {"code": "Social Work", "name": "Department of Social Work", "faculty": "Social Sciences"},
+    {"code": "Sociology", "name": "Department of Sociology and Social Anthropology", "faculty": "Social Sciences"},
+    {"code": "Tribal Studies", "name": "Department of Tribal Studies, Art, Culture & Folk Literature", "faculty": "Tribal Studies"},
+
+    # Faculty of Media, Education & Vocational
+    {"code": "Journalism & Mass Comm.", "name": "Department of Journalism and Mass Communication", "faculty": "Media & Communication"},
+    {"code": "Education", "name": "Department of Education", "faculty": "Education"},
+    {"code": "Physical Education", "name": "Department of Physical Education", "faculty": "Education"},
+    {"code": "Vocational Education", "name": "Department of Vocational Education", "faculty": "Vocational"},
+]
+
+
+STARTER_COURSES = [
+    ("BCA", "BCA", "", "Section A"),
+    ("CSE", "CSE", "", "B"),
+    ("Computer Science", "MCA", "1st Sem", ""),
+    ("Computer Science", "M.Sc CS", "1st Sem", ""),
+    ("Computer Science", "B.Sc CS", "3rd Sem", ""),
+    ("Physics", "M.Sc", "1st Sem", ""),
+    ("Physics", "B.Sc", "3rd Sem", ""),
+    ("Chemistry", "M.Sc", "1st Sem", ""),
+    ("Chemistry", "B.Sc", "3rd Sem", ""),
+    ("Botany", "M.Sc", "1st Sem", ""),
+    ("Botany", "B.Sc", "3rd Sem", ""),
+    ("Zoology", "M.Sc", "1st Sem", ""),
+    ("Biotechnology", "M.Sc", "1st Sem", ""),
+    ("Mathematics", "M.Sc", "1st Sem", ""),
+    ("Mathematics", "B.Sc", "3rd Sem", ""),
+    ("Business Management", "BBA", "1st Sem", ""),
+    ("Business Management", "MBA", "1st Sem", ""),
+    ("Commerce", "B.Com", "1st Sem", ""),
+    ("Commerce", "M.Com", "1st Sem", ""),
+    ("Pharmacy", "B.Pharm", "1st Sem", ""),
+    ("Pharmacy", "D.Pharm", "1st Year", ""),
+    ("English", "M.A.", "1st Sem", ""),
+    ("Hindi", "M.A.", "1st Sem", ""),
+    ("Tribal Studies", "M.A.", "1st Sem", ""),
+]
+
+
+def seed_default_courses(cursor):
+    for dept, name, sem, sec in STARTER_COURSES:
+        cursor.execute('''
+        INSERT OR IGNORE INTO courses (department, name, semester, section)
+        VALUES (?, ?, ?, ?)
+        ''', (dept, name, sem, sec))
+
+
+def format_course_label(name, semester='', section=''):
+    name = (name or '').strip()
+    sem = (semester or '').strip()
+    sec = (section or '').strip()
+    label = name
+    if sem:
+        label = f"{label} — {sem}" if label else sem
+    if sec:
+        sec_clean = sec if sec.lower().startswith('sec') else f"Section {sec}"
+        label = f"{label} ({sec_clean})" if label else sec_clean
+    return label
+
+
+def infer_department_from_course(course_section):
+    """Infers a clean department code from a legacy course_section string."""
+    txt = (course_section or "").upper()
+    if "MCA" in txt:
+        return "Computer Science"
+    if "CSE" in txt or "B.TECH" in txt or "BTECH" in txt:
+        return "CSE"
+    if "BBA" in txt or "MBA" in txt:
+        return "Business Management"
+    if "PHARM" in txt:
+        return "Pharmacy"
+    if "B.COM" in txt or "BCOM" in txt or "M.COM" in txt:
+        return "Commerce"
+    if "BOTANY" in txt:
+        return "Botany"
+    if "ZOOLOGY" in txt:
+        return "Zoology"
+    if "BIOTECH" in txt:
+        return "Biotechnology"
+    if "CHEM" in txt:
+        return "Chemistry"
+    if "PHYS" in txt:
+        return "Physics"
+    if "MATH" in txt:
+        return "Mathematics"
+    if "B.SC" in txt or "BSC" in txt or "M.SC" in txt or "MSC" in txt:
+        return "Computer Science"
+    if "TRIBAL" in txt:
+        return "Tribal Studies"
+    if "HINDI" in txt:
+        return "Hindi"
+    if "ENGLISH" in txt:
+        return "English"
+    return "BCA"
 
 def seed_mock_data(conn):
     cursor = conn.cursor()
@@ -274,20 +449,260 @@ def update_settings(settings_dict):
     conn.commit()
     conn.close()
 
-def add_student(student_id, name, course_section):
+def add_student(student_id, name, course_section, department=None):
     conn = get_db_connection()
     cursor = conn.cursor()
+    dept_val = (department or '').strip() or infer_department_from_course(course_section)
     try:
         cursor.execute('''
-        INSERT OR REPLACE INTO students (student_id, name, course_section)
-        VALUES (?, ?, ?)
-        ''', (student_id, name, course_section))
+        INSERT OR REPLACE INTO students (student_id, name, course_section, department)
+        VALUES (?, ?, ?, ?)
+        ''', (student_id, name, course_section, dept_val))
         conn.commit()
         success = True
     except Exception:
         success = False
     conn.close()
     return success
+
+
+def get_departments():
+    """Returns official IGNTU departments merged with any custom department in DB, plus student & course counts."""
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    student_rows = cursor.execute('''
+    SELECT COALESCE(NULLIF(TRIM(department), ''), 'BCA') as dept, COUNT(*) as cnt
+    FROM students
+    GROUP BY dept
+    ''').fetchall()
+    course_rows = cursor.execute('''
+    SELECT COALESCE(NULLIF(TRIM(department), ''), 'BCA') as dept, COUNT(*) as cnt
+    FROM courses
+    GROUP BY dept
+    ''').fetchall()
+    conn.close()
+
+    student_counts = {r['dept']: int(r['cnt']) for r in student_rows}
+    course_counts = {r['dept']: int(r['cnt']) for r in course_rows}
+    seen = set()
+    catalog = []
+    for d in DEFAULT_DEPARTMENTS:
+        code = d['code']
+        seen.add(code)
+        catalog.append({
+            'code': code,
+            'name': d['name'],
+            'faculty': d.get('faculty', 'IGNTU'),
+            'student_count': student_counts.get(code, 0),
+            'course_count': course_counts.get(code, 0),
+        })
+    extra_depts = set(student_counts.keys()) | set(course_counts.keys())
+    for dept_code in sorted(extra_depts):
+        if dept_code not in seen:
+            catalog.append({
+                'code': dept_code,
+                'name': dept_code,
+                'faculty': 'Custom',
+                'student_count': student_counts.get(dept_code, 0),
+                'course_count': course_counts.get(dept_code, 0),
+            })
+    return catalog
+
+
+def _normalize_dept_filter(department):
+    if not department:
+        return None
+    d = str(department).strip()
+    if not d or d.lower() in ('all', 'all departments'):
+        return None
+    return d
+
+
+def get_courses(department=None):
+    """Lists courses/semesters from SQLite with live matched student counts."""
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    dept = _normalize_dept_filter(department)
+
+    if dept:
+        rows = cursor.execute('''
+        SELECT id, department, name, semester, section, created_at
+        FROM courses
+        WHERE department = ?
+        ORDER BY name ASC, semester ASC, section ASC
+        ''', (dept,)).fetchall()
+        student_rows = cursor.execute('''
+        SELECT department, course_section FROM students
+        WHERE COALESCE(NULLIF(TRIM(department), ''), 'BCA') = ?
+        ''', (dept,)).fetchall()
+    else:
+        rows = cursor.execute('''
+        SELECT id, department, name, semester, section, created_at
+        FROM courses
+        ORDER BY department ASC, name ASC, semester ASC, section ASC
+        ''').fetchall()
+        student_rows = cursor.execute('''
+        SELECT COALESCE(NULLIF(TRIM(department), ''), 'BCA') as department, course_section FROM students
+        ''').fetchall()
+    conn.close()
+
+    courses = []
+    for r in rows:
+        label = format_course_label(r['name'], r['semester'], r['section'])
+        c_dept = r['department']
+        name_low = (r['name'] or '').strip().lower()
+        sem_low = (r['semester'] or '').strip().lower()
+        sec_low = (r['section'] or '').strip().lower()
+        label_low = label.lower()
+
+        matched = 0
+        for sr in student_rows:
+            if sr['department'] != c_dept:
+                continue
+            cs = (sr['course_section'] or '').strip().lower()
+            if not cs:
+                continue
+            if cs == label_low:
+                matched += 1
+            elif name_low and name_low in cs and (not sem_low or sem_low in cs) and (not sec_low or sec_low.replace('section ', '') in cs):
+                matched += 1
+
+        courses.append({
+            'id': r['id'],
+            'department': c_dept,
+            'name': r['name'],
+            'semester': r['semester'] or '',
+            'section': r['section'] or '',
+            'label': label,
+            'student_count': matched,
+            'created_at': r['created_at'],
+        })
+    return courses
+
+
+def add_course(department, name, semester='', section=''):
+    """Adds a course/semester manually under a department. Returns (ok, result_or_error)."""
+    dept = (department or '').strip()
+    name_clean = (name or '').strip()
+    sem_clean = (semester or '').strip()
+    sec_clean = (section or '').strip()
+
+    if not dept or not name_clean:
+        return False, "Department and Course Name are required."
+
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute('''
+        INSERT INTO courses (department, name, semester, section)
+        VALUES (?, ?, ?, ?)
+        ''', (dept, name_clean, sem_clean, sec_clean))
+        cid = cursor.lastrowid
+        conn.commit()
+        conn.close()
+        return True, {
+            'id': cid,
+            'department': dept,
+            'name': name_clean,
+            'semester': sem_clean,
+            'section': sec_clean,
+            'label': format_course_label(name_clean, sem_clean, sec_clean),
+            'student_count': 0,
+        }
+    except sqlite3.IntegrityError:
+        conn.close()
+        return False, f"'{format_course_label(name_clean, sem_clean, sec_clean)}' already exists in {dept}."
+    except Exception as e:
+        conn.close()
+        return False, str(e)
+
+
+def delete_course(course_id):
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute('DELETE FROM courses WHERE id = ?', (int(course_id),))
+    deleted = cursor.rowcount > 0
+    conn.commit()
+    conn.close()
+    return deleted
+
+
+def add_manual_student(student_id, name, department, course_section=''):
+    """Adds a student manually to a department/course roster without requiring webcam photos yet."""
+    sid = (student_id or '').strip()
+    name_clean = (name or '').strip()
+    dept = (department or '').strip() or infer_department_from_course(course_section)
+    cs = (course_section or '').strip() or dept
+
+    if not sid or not name_clean:
+        return False, "Student ID / Roll No. and Full Name are required."
+
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute('SELECT student_id FROM students WHERE student_id = ?', (sid,))
+        if cursor.fetchone():
+            conn.close()
+            return False, f"Student ID '{sid}' already exists."
+        cursor.execute('''
+        INSERT INTO students (student_id, name, course_section, department)
+        VALUES (?, ?, ?, ?)
+        ''', (sid, name_clean, cs, dept))
+        conn.commit()
+        conn.close()
+        return True, {
+            'student_id': sid,
+            'name': name_clean,
+            'department': dept,
+            'course_section': cs,
+            'photo_count': 0,
+            'attendance_pct': None,
+        }
+    except Exception as e:
+        conn.close()
+        return False, str(e)
+
+
+def update_student_assignment(student_id, name=None, department=None, course_section=None):
+    """Updates an existing student's name, department, and/or course/semester assignment."""
+    sid = (student_id or '').strip()
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    row = cursor.execute('SELECT student_id, name, department, course_section FROM students WHERE student_id = ?', (sid,)).fetchone()
+    if not row:
+        conn.close()
+        return False, "Student not found."
+
+    new_name = (name if name is not None and name.strip() else row['name'])
+    new_dept = (department.strip() if department is not None and department.strip() else (row['department'] or 'BCA'))
+    new_cs = (course_section.strip() if course_section is not None and course_section.strip() else (row['course_section'] or ''))
+
+    cursor.execute('''
+    UPDATE students
+    SET name = ?, department = ?, course_section = ?
+    WHERE student_id = ?
+    ''', (new_name, new_dept, new_cs, sid))
+    conn.commit()
+    conn.close()
+    return True, {
+        'student_id': sid,
+        'name': new_name,
+        'department': new_dept,
+        'course_section': new_cs,
+    }
+
+
+def delete_student(student_id):
+    sid = (student_id or '').strip()
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute('DELETE FROM student_photos WHERE student_id = ?', (sid,))
+    cursor.execute('DELETE FROM attendance WHERE student_id = ?', (sid,))
+    cursor.execute('DELETE FROM students WHERE student_id = ?', (sid,))
+    deleted = cursor.rowcount > 0
+    conn.commit()
+    conn.close()
+    return deleted
 
 def delete_student_photos(student_id):
     conn = get_db_connection()
@@ -441,7 +856,7 @@ def get_today_marked_map(date_str=None):
     }
 
 
-def get_last_saved_attendance():
+def get_last_saved_attendance(department=None):
     """
     Returns the most recently saved Present/Late attendance record from SQLite,
     strictly ordered by date DESC, time DESC, id DESC.
@@ -449,14 +864,29 @@ def get_last_saved_attendance():
     conn = get_db_connection()
     cursor = conn.cursor()
     today_str = get_ist_today().isoformat()
-    cursor.execute('''
-    SELECT a.id, a.student_id, s.name, s.course_section, a.date, a.time, a.confidence, a.status
-    FROM attendance a
-    LEFT JOIN students s ON s.student_id = a.student_id
-    WHERE a.status IN ('Present', 'Late')
-    ORDER BY a.date DESC, a.time DESC, a.id DESC
-    LIMIT 1
-    ''')
+    dept = _normalize_dept_filter(department)
+
+    if dept:
+        cursor.execute('''
+        SELECT a.id, a.student_id, s.name, s.course_section, COALESCE(NULLIF(TRIM(s.department), ''), 'BCA') as department,
+               a.date, a.time, a.confidence, a.status
+        FROM attendance a
+        JOIN students s ON s.student_id = a.student_id
+        WHERE a.status IN ('Present', 'Late')
+          AND COALESCE(NULLIF(TRIM(s.department), ''), 'BCA') = ?
+        ORDER BY a.date DESC, a.time DESC, a.id DESC
+        LIMIT 1
+        ''', (dept,))
+    else:
+        cursor.execute('''
+        SELECT a.id, a.student_id, s.name, s.course_section, COALESCE(NULLIF(TRIM(s.department), ''), 'BCA') as department,
+               a.date, a.time, a.confidence, a.status
+        FROM attendance a
+        LEFT JOIN students s ON s.student_id = a.student_id
+        WHERE a.status IN ('Present', 'Late')
+        ORDER BY a.date DESC, a.time DESC, a.id DESC
+        LIMIT 1
+        ''')
     r = cursor.fetchone()
     conn.close()
     if not r:
@@ -466,6 +896,7 @@ def get_last_saved_attendance():
         'student_id': r['student_id'],
         'name': r['name'] or r['student_id'],
         'course_section': r['course_section'] or '',
+        'department': r['department'] or 'BCA',
         'date': r['date'],
         'time': r['time'] or '—',
         'confidence': f"{round(r['confidence'], 1)}%" if r['confidence'] is not None else '—',
@@ -475,62 +906,102 @@ def get_last_saved_attendance():
     }
 
 
-def get_enrolled_students():
-    """Returns all students with their saved face photo counts."""
+def get_enrolled_students(department=None, course=None):
+    """Returns all students with their saved face photo counts, department, course/semester, and attendance %."""
     conn = get_db_connection()
     cursor = conn.cursor()
-    cursor.execute('''
-    SELECT s.student_id, s.name, s.course_section, COUNT(p.id) as photo_count
+    dept = _normalize_dept_filter(department)
+    course_clean = (course or '').strip()
+    if course_clean.lower() in ('', 'all', 'all courses'):
+        course_clean = None
+
+    query = '''
+    SELECT s.student_id, s.name, s.course_section,
+           COALESCE(NULLIF(TRIM(s.department), ''), 'BCA') as department,
+           (SELECT COUNT(p.id) FROM student_photos p WHERE p.student_id = s.student_id) as photo_count,
+           (SELECT CAST(SUM(CASE WHEN a.status IN ('Present', 'Late') THEN 1 ELSE 0 END) AS REAL) / COUNT(a.id) * 100
+            FROM attendance a WHERE a.student_id = s.student_id) as attendance_pct
     FROM students s
-    LEFT JOIN student_photos p ON s.student_id = p.student_id
-    GROUP BY s.student_id
-    ORDER BY photo_count DESC, s.name ASC
-    ''')
-    rows = cursor.fetchall()
+    WHERE 1=1
+    '''
+    params = []
+    if dept:
+        query += " AND COALESCE(NULLIF(TRIM(s.department), ''), 'BCA') = ?"
+        params.append(dept)
+    if course_clean:
+        # Match flexibly so 'M.Sc — 1st Sem' matches 'M.Sc 1st Sem' or 'M.Sc — 1st Sem (Section A)'
+        parts = [p.strip() for p in course_clean.replace('—', ' ').replace('(', ' ').replace(')', ' ').split() if p.strip() and p.lower() != 'section']
+        for part in parts:
+            query += " AND LOWER(COALESCE(s.course_section, '')) LIKE ?"
+            params.append(f"%{part.lower()}%")
+
+    query += " ORDER BY photo_count DESC, s.name ASC"
+    rows = cursor.execute(query, params).fetchall()
     conn.close()
     return [
         {
             'student_id': r['student_id'],
             'name': r['name'],
             'course_section': r['course_section'] or '',
+            'department': r['department'] or 'BCA',
             'photo_count': int(r['photo_count']),
+            'attendance_pct': int(round(r['attendance_pct'])) if r['attendance_pct'] is not None else None,
         }
         for r in rows
     ]
 
 
-def get_today_attendance():
+def get_today_attendance(department=None):
     conn = get_db_connection()
     cursor = conn.cursor()
     today_str = get_ist_today().isoformat()
-    
-    # Join with students to get names and metadata
-    cursor.execute('''
-    SELECT s.student_id, s.name, s.course_section, a.time, a.confidence, a.status
-    FROM students s
-    LEFT JOIN attendance a ON s.student_id = a.student_id AND a.date = ?
-    ORDER BY 
-      CASE a.status 
-        WHEN 'Present' THEN 1 
-        WHEN 'Late' THEN 2 
-        WHEN 'Absent' THEN 3 
-        ELSE 4 
-      END,
-      a.time DESC,
-      s.name ASC
-    ''', (today_str,))
-    
+    dept = _normalize_dept_filter(department)
+
+    if dept:
+        cursor.execute('''
+        SELECT s.student_id, s.name, s.course_section, COALESCE(NULLIF(TRIM(s.department), ''), 'BCA') as department,
+               a.time, a.confidence, a.status
+        FROM students s
+        LEFT JOIN attendance a ON s.student_id = a.student_id AND a.date = ?
+        WHERE COALESCE(NULLIF(TRIM(s.department), ''), 'BCA') = ?
+        ORDER BY 
+          CASE a.status 
+            WHEN 'Present' THEN 1 
+            WHEN 'Late' THEN 2 
+            WHEN 'Absent' THEN 3 
+            ELSE 4 
+          END,
+          a.time DESC,
+          s.name ASC
+        ''', (today_str, dept))
+    else:
+        cursor.execute('''
+        SELECT s.student_id, s.name, s.course_section, COALESCE(NULLIF(TRIM(s.department), ''), 'BCA') as department,
+               a.time, a.confidence, a.status
+        FROM students s
+        LEFT JOIN attendance a ON s.student_id = a.student_id AND a.date = ?
+        ORDER BY 
+          CASE a.status 
+            WHEN 'Present' THEN 1 
+            WHEN 'Late' THEN 2 
+            WHEN 'Absent' THEN 3 
+            ELSE 4 
+          END,
+          a.time DESC,
+          s.name ASC
+        ''', (today_str,))
+
     rows = cursor.fetchall()
     conn.close()
-    
-    # Format results
+
     logs = []
     for r in rows:
         status = r['status'] if r['status'] is not None else 'Absent'
         logs.append({
             'student_id': r['student_id'],
             'name': r['name'],
-            'course_section': r['course_section'],
+            'course_section': r['course_section'] or '',
+            'department': r['department'] or 'BCA',
             'date': today_str,
             'time': r['time'] if r['time'] else '—',
             'confidence': f"{round(r['confidence'], 1)}%" if r['confidence'] is not None else '—',
@@ -538,61 +1009,101 @@ def get_today_attendance():
         })
     return logs
 
-def get_dashboard_stats():
+
+def get_dashboard_stats(department=None):
     conn = get_db_connection()
     cursor = conn.cursor()
-    
     today_str = get_ist_today().isoformat()
-    
-    # 1. Total Students
-    cursor.execute('SELECT COUNT(*) FROM students')
-    total_students = cursor.fetchone()[0]
-    
-    # 2. Today stats
-    cursor.execute("SELECT COUNT(*) FROM attendance WHERE date = ? AND status IN ('Present', 'Late')", (today_str,))
-    present_today = cursor.fetchone()[0]
-    
-    cursor.execute("SELECT COUNT(*) FROM attendance WHERE date = ? AND status = 'Absent'", (today_str,))
-    absent_today = cursor.fetchone()[0]
-    
-    # Make sure we account for unrecorded students today as Absent
+    dept = _normalize_dept_filter(department)
+
+    if dept:
+        cursor.execute(
+            "SELECT COUNT(*) FROM students WHERE COALESCE(NULLIF(TRIM(department), ''), 'BCA') = ?",
+            (dept,),
+        )
+        total_students = cursor.fetchone()[0]
+
+        cursor.execute('''
+        SELECT COUNT(*) FROM attendance a
+        JOIN students s ON s.student_id = a.student_id
+        WHERE a.date = ? AND a.status IN ('Present', 'Late')
+          AND COALESCE(NULLIF(TRIM(s.department), ''), 'BCA') = ?
+        ''', (today_str, dept))
+        present_today = cursor.fetchone()[0]
+
+        cursor.execute('''
+        SELECT COUNT(*) FROM attendance a
+        JOIN students s ON s.student_id = a.student_id
+        WHERE a.date = ? AND a.status = 'Absent'
+          AND COALESCE(NULLIF(TRIM(s.department), ''), 'BCA') = ?
+        ''', (today_str, dept))
+        absent_today = cursor.fetchone()[0]
+
+        cursor.execute('''
+        SELECT CAST(SUM(CASE WHEN a.status IN ('Present', 'Late') THEN 1 ELSE 0 END) AS REAL) / COUNT(*) * 100 as rate
+        FROM attendance a
+        JOIN students s ON s.student_id = a.student_id
+        WHERE COALESCE(NULLIF(TRIM(s.department), ''), 'BCA') = ?
+        ''', (dept,))
+        avg_row = cursor.fetchone()
+
+        cursor.execute('''
+        SELECT s.student_id, s.name, s.course_section, COALESCE(NULLIF(TRIM(s.department), ''), 'BCA') as department,
+               CAST(SUM(CASE WHEN a.status IN ('Present', 'Late') THEN 1 ELSE 0 END) AS REAL) / COUNT(a.id) * 100 as rate
+        FROM students s
+        JOIN attendance a ON s.student_id = a.student_id
+        WHERE COALESCE(NULLIF(TRIM(s.department), ''), 'BCA') = ?
+        GROUP BY s.student_id
+        HAVING rate < 75.0
+        ORDER BY rate ASC
+        ''', (dept,))
+        low_rows = cursor.fetchall()
+    else:
+        cursor.execute('SELECT COUNT(*) FROM students')
+        total_students = cursor.fetchone()[0]
+
+        cursor.execute("SELECT COUNT(*) FROM attendance WHERE date = ? AND status IN ('Present', 'Late')", (today_str,))
+        present_today = cursor.fetchone()[0]
+
+        cursor.execute("SELECT COUNT(*) FROM attendance WHERE date = ? AND status = 'Absent'", (today_str,))
+        absent_today = cursor.fetchone()[0]
+
+        cursor.execute('''
+        SELECT CAST(SUM(CASE WHEN status IN ('Present', 'Late') THEN 1 ELSE 0 END) AS REAL) / COUNT(*) * 100 as rate
+        FROM attendance
+        ''')
+        avg_row = cursor.fetchone()
+
+        cursor.execute('''
+        SELECT s.student_id, s.name, s.course_section, COALESCE(NULLIF(TRIM(s.department), ''), 'BCA') as department,
+               CAST(SUM(CASE WHEN a.status IN ('Present', 'Late') THEN 1 ELSE 0 END) AS REAL) / COUNT(a.id) * 100 as rate
+        FROM students s
+        JOIN attendance a ON s.student_id = a.student_id
+        GROUP BY s.student_id
+        HAVING rate < 75.0
+        ORDER BY rate ASC
+        ''')
+        low_rows = cursor.fetchall()
+
     if present_today + absent_today < total_students:
         absent_today = total_students - present_today
-        
-    # 3. Overall Average Attendance rate (percentage)
-    # Calculate for each student: (days present/late) / total_days
-    cursor.execute('''
-    SELECT 
-      CAST(SUM(CASE WHEN status IN ('Present', 'Late') THEN 1 ELSE 0 END) AS REAL) / COUNT(*) * 100 as rate
-    FROM attendance
-    ''')
-    avg_row = cursor.fetchone()
+
     avg_attendance = int(round(avg_row['rate'])) if avg_row and avg_row['rate'] is not None else 0
-    
-    # 4. Low attendance alerts (below 75%)
-    # Group by student, get their rate
-    cursor.execute('''
-    SELECT s.student_id, s.name, s.course_section,
-           CAST(SUM(CASE WHEN a.status IN ('Present', 'Late') THEN 1 ELSE 0 END) AS REAL) / COUNT(a.id) * 100 as rate
-    FROM students s
-    JOIN attendance a ON s.student_id = a.student_id
-    GROUP BY s.student_id
-    HAVING rate < 75.0
-    ORDER BY rate ASC
-    ''')
-    low_rows = cursor.fetchall()
+
     low_attendance_alerts = []
     for r in low_rows:
         low_attendance_alerts.append({
             'student_id': r['student_id'],
             'name': r['name'],
             'course_section': r['course_section'] if r['course_section'] else '—',
+            'department': r['department'] or 'BCA',
             'rate': int(round(r['rate']))
         })
-        
+
     conn.close()
-    
+
     return {
+        'department': dept or 'All',
         'total_students': total_students,
         'present_today': present_today,
         'absent_today': absent_today,
@@ -600,13 +1111,15 @@ def get_dashboard_stats():
         'low_attendance_alerts': low_attendance_alerts
     }
 
-def get_report_data(date_str, course_filter):
+
+def get_report_data(date_str, course_filter="All", department=None):
     conn = get_db_connection()
     cursor = conn.cursor()
-    
-    # Get daily logs for specific date and course
+    dept = _normalize_dept_filter(department)
+
     query = '''
-    SELECT s.student_id, s.name, s.course_section, a.time, a.confidence, a.status,
+    SELECT s.student_id, s.name, s.course_section, COALESCE(NULLIF(TRIM(s.department), ''), 'BCA') as department,
+           a.time, a.confidence, a.status,
            (SELECT CAST(SUM(CASE WHEN sub_a.status IN ('Present', 'Late') THEN 1 ELSE 0 END) AS REAL) / COUNT(sub_a.id) * 100 
             FROM attendance sub_a WHERE sub_a.student_id = s.student_id) as total_pct
     FROM students s
@@ -614,27 +1127,32 @@ def get_report_data(date_str, course_filter):
     WHERE 1=1
     '''
     params = [date_str]
-    
-    if course_filter and course_filter != 'BCA — All Sections' and course_filter != 'All':
+
+    if dept:
+        query += " AND COALESCE(NULLIF(TRIM(s.department), ''), 'BCA') = ?"
+        params.append(dept)
+
+    if course_filter and course_filter not in ('BCA — All Sections', 'All', 'All Sections'):
         query += ' AND s.course_section LIKE ?'
         params.append(f"%{course_filter}%")
-        
+
     query += ' ORDER BY s.student_id ASC'
-    
+
     cursor.execute(query, params)
     rows = cursor.fetchall()
     conn.close()
-    
+
     report = []
     for r in rows:
         roll = r['student_id'].split('/')[-1] if '/' in r['student_id'] else r['student_id']
         total_pct = int(round(r['total_pct'])) if r['total_pct'] is not None else 0
-        
         status = r['status'] if r['status'] is not None else 'Absent'
         report.append({
             'roll': roll,
             'student_id': r['student_id'],
             'name': r['name'],
+            'department': r['department'] or 'BCA',
+            'course_section': r['course_section'] or '—',
             'time': r['time'] if r['time'] else '—',
             'confidence': f"{int(round(r['confidence']))}%" if r['confidence'] is not None else '—',
             'total_pct': f"{total_pct}%",
